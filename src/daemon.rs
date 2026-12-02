@@ -25,7 +25,7 @@ use crate::downstream::{
     HFS_TYPE_WEATHER_ORACLE,
 };
 use crate::types::{
-    pack_feed_rules, AssignedFeed, FeedSchema, ObservationValue, CAP_ALL_PUBLIC,
+    pack_feed_rules, AssignedFeed, ConnectorKind, FeedSchema, ObservationValue, CAP_ALL_PUBLIC,
 };
 
 #[derive(Clone)]
@@ -101,6 +101,7 @@ pub struct SuperOracleDaemon {
     pub extra_workers: Vec<(usize, OracleSigner, Option<H160>, ConnectorHub)>,
     pub snapshot: Arc<Mutex<DaemonRuntimeSnapshot>>,
     backoff: Arc<Mutex<HashMap<H256, (u32, Instant)>>>,
+    last_downstream_block: Arc<Mutex<u64>>,
     seeded_catalog: bool,
 }
 
@@ -123,6 +124,7 @@ impl SuperOracleDaemon {
             extra_workers: Vec::new(),
             snapshot,
             backoff: Arc::new(Mutex::new(HashMap::new())),
+            last_downstream_block: Arc::new(Mutex::new(0)),
             seeded_catalog: false,
         }
     }
@@ -461,10 +463,17 @@ impl SuperOracleDaemon {
         let mut due_feeds: Vec<AssignedFeed> = feeds
             .iter()
             .filter(|f| {
+                // Stream live 24/5 FX, 24/7 Crypto, and Equities/Futures every 3 blocks (~12s)
+                let eff_cadence = match f.connector {
+                    ConnectorKind::FxSpot
+                    | ConnectorKind::CryptoMarket
+                    | ConnectorKind::EquitiesYahoo => f.cadence_blocks.min(3),
+                    _ => f.cadence_blocks,
+                };
                 let continuous_due = f.expiry_block == 0
-                    && f.cadence_blocks > 0
+                    && eff_cadence > 0
                     && (f.last_reported_block == 0
-                        || cur_blk >= f.last_reported_block.saturating_add(f.cadence_blocks));
+                        || cur_blk >= f.last_reported_block.saturating_add(eff_cadence));
                 if !(f.due_now || continuous_due) {
                     return false;
                 }
@@ -596,10 +605,23 @@ impl SuperOracleDaemon {
             }
         }
 
-        // Also synchronize downstream specialized vertical Oracle HFSes (`WeatherOracle` & `EventOracle`)!
-        let downstream =
-            sync_downstream_oracle_hfses(&self.rpc, self.cfg.hfs_registry, cur_blk, slot, hub)
-                .await;
+        // Synchronize downstream vertical Oracle HFSes (`WeatherOracle` & `EventOracle`) every ~20 blocks
+        // so fast 12s FX/Crypto/Equity ticks on `SuperOracle` never wait on downstream checks.
+        let run_downstream = if let Ok(mut lg) = self.last_downstream_block.lock() {
+            if *lg == 0 || cur_blk >= lg.saturating_add(20) {
+                *lg = cur_blk;
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        };
+        let downstream = if run_downstream {
+            sync_downstream_oracle_hfses(&self.rpc, self.cfg.hfs_registry, cur_blk, slot, hub).await
+        } else {
+            DownstreamSyncStats::default()
+        };
 
         Ok((cur_blk, staked, feeds.len(), submitted_now, downstream))
     }
@@ -645,6 +667,7 @@ impl SuperOracleDaemon {
                 extra_workers: Vec::new(),
                 snapshot: self.snapshot.clone(),
                 backoff: self.backoff.clone(),
+                last_downstream_block: self.last_downstream_block.clone(),
                 seeded_catalog: true,
             };
             extra_tasks.push(tokio::spawn(async move {

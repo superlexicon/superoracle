@@ -388,6 +388,25 @@ impl ConnectorHub {
         self.fetch_connector(feed.connector, &feed.params_json).await
     }
 
+    fn effective_ttl(&self, connector: ConnectorKind) -> Duration {
+        match connector {
+            // Fast-ticking 24/5 & 24/7 financial, crypto, and live ADS-B aviation feeds:
+            // keep RAM cache ultra-short (8s) so every on-chain cadence window gets a fresh tick!
+            ConnectorKind::FxSpot
+            | ConnectorKind::EquitiesYahoo
+            | ConnectorKind::CryptoMarket
+            | ConnectorKind::AviationFlights
+            | ConnectorKind::SportsEvents
+            | ConnectorKind::WebhookDigest => self.ttl.min(Duration::from_secs(8)),
+            // Moderate institutional/government feeds:
+            ConnectorKind::MacroRates
+            | ConnectorKind::SpaceWeatherRf
+            | ConnectorKind::ShippingTransit => self.ttl.min(Duration::from_secs(45)),
+            // Gridded NWP / hydrological / environmental models: preserve full TTL (180s)
+            _ => self.ttl,
+        }
+    }
+
     pub async fn fetch_connector(
         &self,
         connector: ConnectorKind,
@@ -399,9 +418,10 @@ impl ConnectorHub {
             connector as u8,
             params_json.trim()
         );
+        let max_age = self.effective_ttl(connector);
         if let Ok(guard) = self.cache.lock() {
             if let Some(hit) = guard.get(&cache_key) {
-                if hit.at.elapsed() < self.ttl {
+                if hit.at.elapsed() < max_age {
                     return Ok(hit.report.clone());
                 }
             }
@@ -988,45 +1008,113 @@ impl ConnectorHub {
         })
     }
 
+    async fn fetch_yahoo_fx_1m(
+        &self,
+        host_idx: usize,
+        base: &str,
+        quote: &str,
+    ) -> Result<(String, [u8; 32], f64)> {
+        let host = if host_idx % 2 == 0 {
+            "query1.finance.yahoo.com"
+        } else {
+            "query2.finance.yahoo.com"
+        };
+        let pair = percent_encode_component(&format!("{base}{quote}=X"));
+        // Use 1-minute intraday candles (`interval=1m&range=1d`) because `meta.regularMarketPrice`
+        // on Yahoo FX (`=X`) truncates to 3 decimal places (e.g., `1.294` instead of `1.2941`),
+        // whereas `/indicators/quote/0/close` carries full 5-decimal interbank pip precision!
+        let u = format!("https://{host}/v8/finance/chart/{pair}?interval=1m&range=1d");
+        let (_r, d, j) = self.fetch_raw(&u).await?;
+        let reg_px = j
+            .pointer("/chart/result/0/meta/regularMarketPrice")
+            .and_then(Value::as_f64);
+        let last_1m = j
+            .pointer("/chart/result/0/indicators/quote/0/close")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.iter().rev().find_map(Value::as_f64));
+
+        let rate = match (last_1m, reg_px) {
+            (Some(c), Some(r)) if r > 0.0 && ((c - r) / r).abs() < 0.03 => c,
+            (Some(c), None) if c > 0.0 => c,
+            (_, Some(r)) if r > 0.0 => r,
+            _ => bail!("missing Yahoo 1m FX rate for {base}/{quote}"),
+        };
+        Ok((format!("YAHOO-FX-Q{}", (host_idx % 2) + 1), d, rate))
+    }
+
+    async fn fetch_cnbc_fx_quote(&self, base: &str, quote: &str) -> Result<(String, [u8; 32], f64)> {
+        let parse_usd_leg = |q: &Value, ccy: &str| -> Option<f64> {
+            let last = q.get("last")?.as_str().and_then(parse_clean_f64)?;
+            if last <= 0.0 {
+                return None;
+            }
+            let name = q.get("name").and_then(Value::as_str).unwrap_or("");
+            // Returns units of `ccy` per `1 USD` (`USD/{ccy}`)
+            if name.eq_ignore_ascii_case(&format!("{ccy}/USD")) {
+                Some(1.0 / last)
+            } else {
+                Some(last)
+            }
+        };
+
+        if base == "USD" {
+            let ric = percent_encode_component(&format!("{quote}="));
+            let u = format!(
+                "https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol?symbols={ric}&requestMethod=itv&noform=1&partnerId=2&fund=1&exthrs=1&output=json"
+            );
+            let (_r, d, j) = self.fetch_raw(&u).await?;
+            let q = j
+                .pointer("/FormattedQuoteResult/FormattedQuote/0")
+                .ok_or_else(|| anyhow!("missing CNBC FX quote for {quote}="))?;
+            let usd_to_quote =
+                parse_usd_leg(q, quote).ok_or_else(|| anyhow!("invalid CNBC FX rate for {quote}="))?;
+            return Ok(("CNBC-REUTERS-FX".to_string(), d, usd_to_quote));
+        }
+
+        if quote == "USD" {
+            let ric = percent_encode_component(&format!("{base}="));
+            let u = format!(
+                "https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol?symbols={ric}&requestMethod=itv&noform=1&partnerId=2&fund=1&exthrs=1&output=json"
+            );
+            let (_r, d, j) = self.fetch_raw(&u).await?;
+            let q = j
+                .pointer("/FormattedQuoteResult/FormattedQuote/0")
+                .ok_or_else(|| anyhow!("missing CNBC FX quote for {base}="))?;
+            let usd_to_base =
+                parse_usd_leg(q, base).ok_or_else(|| anyhow!("invalid CNBC FX rate for {base}="))?;
+            return Ok(("CNBC-REUTERS-FX".to_string(), d, 1.0 / usd_to_base));
+        }
+
+        // Cross rate (`base != USD && quote != USD`): triangulate `{base}=` and `{quote}=` in 1 call
+        let rics = percent_encode_component(&format!("{base}=|{quote}="));
+        let u = format!(
+            "https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol?symbols={rics}&requestMethod=itv&noform=1&partnerId=2&fund=1&exthrs=1&output=json"
+        );
+        let (_r, d, j) = self.fetch_raw(&u).await?;
+        let q0 = j
+            .pointer("/FormattedQuoteResult/FormattedQuote/0")
+            .ok_or_else(|| anyhow!("missing CNBC cross leg 0"))?;
+        let q1 = j
+            .pointer("/FormattedQuoteResult/FormattedQuote/1")
+            .ok_or_else(|| anyhow!("missing CNBC cross leg 1"))?;
+        let usd_to_base = parse_usd_leg(q0, base).ok_or_else(|| anyhow!("bad CNBC base leg"))?;
+        let usd_to_quote = parse_usd_leg(q1, quote).ok_or_else(|| anyhow!("bad CNBC quote leg"))?;
+        Ok(("CNBC-REUTERS-FX".to_string(), d, usd_to_quote / usd_to_base))
+    }
+
     async fn fetch_single_fx_provider(
         &self,
         prov: usize,
         base: &str,
         quote: &str,
     ) -> Result<(String, [u8; 32], f64)> {
+        // Primary slots 0..3 all query sub-minute real-time ticking FX feeds (`Yahoo Q1 1m`,
+        // `CNBC Reuters RIC`, `Coinbase Live Spot`, `Yahoo Q2 1m`); daily reference snapshots
+        // (`Open-ER` / `ECB Frankfurter`) sit strictly in slot 4 as last-resort disaster failover.
         match prov % 5 {
-            0 => {
-                let u = format!("https://api.frankfurter.app/latest?from={base}&to={quote}");
-                let (_r, d, j) = self.fetch_raw(&u).await?;
-                let rate = j
-                    .pointer(&format!("/rates/{quote}"))
-                    .and_then(Value::as_f64)
-                    .ok_or_else(|| anyhow!("missing frankfurter rate"))?;
-                Ok(("ECB-FRANKFURTER".to_string(), d, rate))
-            }
-            1 => {
-                let u = format!("https://open.er-api.com/v6/latest/{base}");
-                let (_r, d, j) = self.fetch_raw(&u).await?;
-                let rate = j
-                    .pointer(&format!("/rates/{quote}"))
-                    .and_then(Value::as_f64)
-                    .ok_or_else(|| anyhow!("missing open-er rate"))?;
-                Ok(("OPEN-ER-API".to_string(), d, rate))
-            }
+            0 => self.fetch_yahoo_fx_1m(0, base, quote).await,
+            1 => self.fetch_cnbc_fx_quote(base, quote).await,
             2 => {
-                let bl = base.to_lowercase();
-                let ql = quote.to_lowercase();
-                let u = format!(
-                    "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/{bl}.json"
-                );
-                let (_r, d, j) = self.fetch_raw(&u).await?;
-                let rate = j
-                    .pointer(&format!("/{bl}/{ql}"))
-                    .and_then(Value::as_f64)
-                    .ok_or_else(|| anyhow!("missing currency-cdn rate"))?;
-                Ok(("CURRENCY-CDN".to_string(), d, rate))
-            }
-            3 => {
                 let u = format!("https://api.coinbase.com/v2/exchange-rates?currency={base}");
                 let (_r, d, j) = self.fetch_raw(&u).await?;
                 let rate = j
@@ -1036,17 +1124,22 @@ impl ConnectorHub {
                     .ok_or_else(|| anyhow!("missing coinbase fx rate"))?;
                 Ok(("COINBASE-FX".to_string(), d, rate))
             }
+            3 => self.fetch_yahoo_fx_1m(1, base, quote).await,
             _ => {
-                let pair = percent_encode_component(&format!("{base}{quote}=X"));
-                let u = format!(
-                    "https://query1.finance.yahoo.com/v8/finance/chart/{pair}?interval=1d&range=2d"
-                );
-                let (_r, d, j) = self.fetch_raw(&u).await?;
+                let u = format!("https://open.er-api.com/v6/latest/{base}");
+                if let Ok((_r, d, j)) = self.fetch_raw(&u).await {
+                    if let Some(rate) = j.pointer(&format!("/rates/{quote}")).and_then(Value::as_f64)
+                    {
+                        return Ok(("OPEN-ER-API".to_string(), d, rate));
+                    }
+                }
+                let fu = format!("https://api.frankfurter.app/latest?from={base}&to={quote}");
+                let (_r, d, j) = self.fetch_raw(&fu).await?;
                 let rate = j
-                    .pointer("/chart/result/0/meta/regularMarketPrice")
+                    .pointer(&format!("/rates/{quote}"))
                     .and_then(Value::as_f64)
-                    .ok_or_else(|| anyhow!("missing yahoo fx rate"))?;
-                Ok(("YAHOO-FX".to_string(), d, rate))
+                    .ok_or_else(|| anyhow!("missing frankfurter rate"))?;
+                Ok(("ECB-FRANKFURTER".to_string(), d, rate))
             }
         }
     }
@@ -1234,15 +1327,23 @@ impl ConnectorHub {
             "query2.finance.yahoo.com"
         };
         let enc = percent_encode_component(symbol);
-        let url = format!("https://{host}/v8/finance/chart/{enc}?interval=1d&range=5d");
+        let url = format!("https://{host}/v8/finance/chart/{enc}?interval=1m&range=1d");
         let (_raw, digest, j) = self.fetch_raw(&url).await?;
         let meta = j
             .pointer("/chart/result/0/meta")
             .ok_or_else(|| anyhow!("missing Yahoo chart meta for {symbol}"))?;
-        let price = meta
+        let reg_price = meta
             .get("regularMarketPrice")
             .and_then(Value::as_f64)
             .ok_or_else(|| anyhow!("missing regularMarketPrice for {symbol}"))?;
+        let last_1m = j
+            .pointer("/chart/result/0/indicators/quote/0/close")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.iter().rev().find_map(Value::as_f64));
+        let price = match last_1m {
+            Some(c) if c > 0.0 && ((c - reg_price) / reg_price.max(1e-9)).abs() < 0.03 => c,
+            _ => reg_price,
+        };
         let prev = meta
             .get("chartPreviousClose")
             .or_else(|| meta.get("previousClose"))

@@ -1,5 +1,5 @@
 //! Stateless `SuperOracleDaemon` — recovers 100% of feed assignments & cursors from `OracleRegistry`
-//! on-chain (`Zero Local DB`) and streams multi-domain BFT reports to `SuperOracle`.
+//! on-chain (`Zero Local DB`) and streams 15-domain BFT reports to `SuperOracle`.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -12,13 +12,23 @@ use serde::Serialize;
 use serde_json::json;
 use tracing::{info, warn};
 
+use crate::catalog::{CuratedFeedSpec, DEFAULT_CURATED_FEEDS};
 use crate::chain::{
-    compute_hps_address, decode_address_word, decode_assigned_feeds_hex, decode_feed_state_hex,
-    decode_u64_word, encode_call, parse_h160, unwrap_abi_bytes, AbiArg, OracleRpcClient,
-    OracleSigner, SUBNET1_HFS_REGISTRY_HEX,
+    compute_hps_address, decode_address_word, decode_assigned_feeds_page_hex,
+    decode_feed_state_hex, decode_u64_word, encode_call, parse_h160, read_u64_be, unwrap_abi_bytes,
+    AbiArg, OracleRpcClient, OracleSigner, SUBNET1_HFS_REGISTRY_HEX,
 };
 use crate::connectors::ConnectorHub;
-use crate::types::{AssignedFeed, ObservationValue, CAP_ALL_PUBLIC};
+use crate::types::{
+    pack_feed_rules, AssignedFeed, FeedSchema, ObservationValue, CAP_ALL_PUBLIC,
+};
+
+#[derive(Clone)]
+pub struct ExtraSlotWorker {
+    pub agency_slot: usize,
+    pub signer: OracleSigner,
+    pub identity_override: Option<H160>,
+}
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -32,6 +42,8 @@ pub struct DaemonConfig {
     pub endpoint_label: String,
     pub poll_interval: Duration,
     pub http_cache_ttl: Duration,
+    pub crosscheck: bool,
+    pub auto_seed_catalog: bool,
     pub status_port: Option<u16>,
 }
 
@@ -48,6 +60,8 @@ impl Default for DaemonConfig {
             endpoint_label: "SuperOracle-Public-Node".to_string(),
             poll_interval: Duration::from_secs(6),
             http_cache_ttl: Duration::from_secs(90),
+            crosscheck: true,
+            auto_seed_catalog: false,
             status_port: None,
         }
     }
@@ -61,6 +75,8 @@ pub struct DaemonRuntimeSnapshot {
     pub super_oracle: String,
     pub reporter_identity: String,
     pub agency_slot: usize,
+    pub active_quorum_slots: Vec<usize>,
+    pub crosscheck_enabled: bool,
     pub staked_bond_units: u64,
     pub active_feeds_count: usize,
     pub total_submissions_session: u64,
@@ -71,17 +87,20 @@ pub struct SuperOracleDaemon {
     pub rpc: OracleRpcClient,
     pub signer: Option<OracleSigner>,
     pub hub: ConnectorHub,
+    pub extra_workers: Vec<(usize, OracleSigner, Option<H160>, ConnectorHub)>,
     pub snapshot: Arc<Mutex<DaemonRuntimeSnapshot>>,
-    bootstrapped_reporter: bool,
+    seeded_catalog: bool,
 }
 
 impl SuperOracleDaemon {
     pub fn new(cfg: DaemonConfig, signer: Option<OracleSigner>) -> Self {
         let rpc = OracleRpcClient::new(&cfg.rpc_url);
-        let hub = ConnectorHub::new(cfg.agency_slot, cfg.http_cache_ttl);
+        let hub = ConnectorHub::with_crosscheck(cfg.agency_slot, cfg.http_cache_ttl, cfg.crosscheck);
         let snapshot = Arc::new(Mutex::new(DaemonRuntimeSnapshot {
             rpc_url: rpc.rpc_url().to_string(),
             agency_slot: cfg.agency_slot,
+            active_quorum_slots: vec![cfg.agency_slot],
+            crosscheck_enabled: cfg.crosscheck,
             ..Default::default()
         }));
         Self {
@@ -89,8 +108,25 @@ impl SuperOracleDaemon {
             rpc,
             signer,
             hub,
+            extra_workers: Vec::new(),
             snapshot,
-            bootstrapped_reporter: false,
+            seeded_catalog: false,
+        }
+    }
+
+    pub fn add_extra_slot_workers(&mut self, workers: Vec<ExtraSlotWorker>) {
+        let mut slots = vec![self.cfg.agency_slot];
+        for w in workers {
+            let slot = w.agency_slot % 5;
+            if !slots.contains(&slot) {
+                slots.push(slot);
+            }
+            let hub = ConnectorHub::with_crosscheck(slot, self.cfg.http_cache_ttl, self.cfg.crosscheck);
+            self.extra_workers
+                .push((slot, w.signer, w.identity_override, hub));
+        }
+        if let Ok(mut snap) = self.snapshot.lock() {
+            snap.active_quorum_slots = slots;
         }
     }
 
@@ -118,16 +154,16 @@ impl SuperOracleDaemon {
         Ok((or_addr, so_addr))
     }
 
-    pub async fn resolve_reporter_identity(&self, oracle_registry: H160) -> Result<H160> {
-        if let Some(id) = self.cfg.identity_override {
+    pub async fn resolve_identity_for_signer(
+        &self,
+        oracle_registry: H160,
+        signer: &OracleSigner,
+        id_override: Option<H160>,
+    ) -> Result<H160> {
+        if let Some(id) = id_override {
             return Ok(id);
         }
-        let signer = self
-            .signer
-            .as_ref()
-            .ok_or_else(|| anyhow!("missing reporter private key"))?;
         let derived = compute_hps_address(signer.eoa_address(), 0);
-
         let id_reg_cd = encode_call("identityRegistry()", &[]);
         let id_reg = decode_address_word(&self.rpc.eth_call(oracle_registry, &id_reg_cd).await?);
         if id_reg != H160::zero() {
@@ -144,49 +180,158 @@ impl SuperOracleDaemon {
         Ok(derived)
     }
 
-    async fn ensure_reporter_ready(
-        &mut self,
-        oracle_registry: H160,
-        super_oracle: H160,
-        my_identity: H160,
-    ) -> Result<u64> {
+    pub async fn resolve_reporter_identity(&self, oracle_registry: H160) -> Result<H160> {
         let signer = self
             .signer
             .as_ref()
-            .ok_or_else(|| anyhow!("missing signer"))?;
+            .ok_or_else(|| anyhow!("missing reporter private key"))?;
+        self.resolve_identity_for_signer(oracle_registry, signer, self.cfg.identity_override)
+            .await
+    }
 
-        let id_reg_cd = encode_call("identityRegistry()", &[]);
-        let id_reg = decode_address_word(&self.rpc.eth_call(oracle_registry, &id_reg_cd).await?);
+    /// Paginates through `OracleRegistry.getActiveFeedsForReporter` in 20-item pages so `VIEW_BUF`
+    /// never overflows even when `>32` feeds are active across all 15 domains.
+    pub async fn fetch_all_active_feeds(
+        &self,
+        oracle_registry: H160,
+        reporter: H160,
+    ) -> Result<(u64, Vec<AssignedFeed>)> {
+        const PAGE_SIZE: u64 = 20;
+        let mut offset = 0u64;
+        let cur_blk;
+        let mut all = Vec::new();
 
-        if !self.bootstrapped_reporter {
-            // 1. Check if already registered in OracleRegistry
-            let prof_cd =
-                encode_call("getReporterProfile(address)", &[AbiArg::Address(my_identity)]);
-            let prof_bytes =
-                unwrap_abi_bytes(&self.rpc.eth_call(oracle_registry, &prof_cd).await?)?;
-            if prof_bytes.is_empty() || prof_bytes[0] != 1 {
-                info!(
-                    "Registering reporter 0x{} in OracleRegistry (slot={}, caps=0x{:x})…",
-                    hex::encode(my_identity.as_bytes()),
-                    self.cfg.agency_slot,
-                    self.cfg.capabilities_mask
-                );
-                let reg_cd = encode_call(
-                    "registerReporter(uint64,uint64,string)",
-                    &[
-                        AbiArg::U64(self.cfg.capabilities_mask),
-                        AbiArg::U64(self.cfg.agency_slot as u64),
-                        AbiArg::Str(&self.cfg.endpoint_label),
-                    ],
-                );
-                self.rpc
-                    .execute_via_identity(signer, my_identity, oracle_registry, &reg_cd, &[id_reg])
-                    .await?;
+        loop {
+            let feeds_cd = encode_call(
+                "getActiveFeedsForReporter(address,uint64,uint64)",
+                &[
+                    AbiArg::Address(reporter),
+                    AbiArg::U64(offset),
+                    AbiArg::U64(PAGE_SIZE),
+                ],
+            );
+            let feeds_hex = self.rpc.eth_call(oracle_registry, &feeds_cd).await?;
+            let (blk, total_matched, page) = decode_assigned_feeds_page_hex(&feeds_hex)?;
+            let page_len = page.len() as u64;
+            all.extend(page);
+            offset += page_len;
+            if page_len == 0 || offset >= total_matched {
+                cur_blk = blk;
+                break;
             }
-            self.bootstrapped_reporter = true;
+        }
+        Ok((cur_blk, all))
+    }
+
+    /// Idempotently registers any missing curated feeds from `DEFAULT_CURATED_FEEDS` (`30` feeds
+    /// across all `15` public data domains) into `OracleRegistry`.
+    pub async fn seed_curated_feeds(&self, specs: &[CuratedFeedSpec]) -> Result<usize> {
+        let (oracle_registry, super_oracle) = self.resolve_contracts().await?;
+        let signer = self
+            .signer
+            .as_ref()
+            .ok_or_else(|| anyhow!("missing signer for seeding"))?;
+        let my_identity = self.resolve_reporter_identity(oracle_registry).await?;
+        let id_reg = decode_address_word(
+            &self
+                .rpc
+                .eth_call(oracle_registry, &encode_call("identityRegistry()", &[]))
+                .await?,
+        );
+
+        let mut newly_registered = 0usize;
+        for spec in specs {
+            let fid = spec.feed_id();
+            let check_cd = encode_call("getFeedSpec(bytes32)", &[AbiArg::Bytes32(fid)]);
+            let existing_bytes =
+                unwrap_abi_bytes(&self.rpc.eth_call(oracle_registry, &check_cd).await?)?;
+            if existing_bytes.len() >= 128 && existing_bytes[32] != 0 {
+                continue;
+            }
+
+            let rules = pack_feed_rules(spec.schema, spec.connector, spec.quorum_m);
+            let reg_cd = encode_call(
+                "registerFeed(bytes32,uint64,uint64,uint64,uint64,address,string,bytes)",
+                &[
+                    AbiArg::Bytes32(fid),
+                    AbiArg::U64(rules),
+                    AbiArg::U64(spec.cadence_blocks),
+                    AbiArg::U64(0),
+                    AbiArg::U64(spec.max_deviation_x100),
+                    AbiArg::Address(super_oracle),
+                    AbiArg::Str(spec.label),
+                    AbiArg::Bytes(spec.params_json.as_bytes()),
+                ],
+            );
+
+            let tx = self
+                .rpc
+                .execute_via_identity(
+                    signer,
+                    my_identity,
+                    oracle_registry,
+                    &reg_cd,
+                    &[id_reg, super_oracle],
+                )
+                .await?;
+            newly_registered += 1;
+            info!(
+                "Registered [{}] '{}' (0x{}…) -> tx {}",
+                spec.domain_code,
+                spec.label,
+                &hex::encode(fid)[..12],
+                tx
+            );
+        }
+        Ok(newly_registered)
+    }
+
+    async fn ensure_worker_ready(
+        &self,
+        oracle_registry: H160,
+        super_oracle: H160,
+        id_reg: H160,
+        signer: &OracleSigner,
+        my_identity: H160,
+        slot: usize,
+    ) -> Result<u64> {
+        // 1. Check / auto-upgrade reporter capabilities & slot in OracleRegistry
+        let prof_cd = encode_call("getReporterProfile(address)", &[AbiArg::Address(my_identity)]);
+        let prof_bytes = unwrap_abi_bytes(&self.rpc.eth_call(oracle_registry, &prof_cd).await?)?;
+        let existing_active = prof_bytes.first().copied().unwrap_or(0) == 1;
+        let existing_slot = prof_bytes.get(1).copied().unwrap_or(255) as usize;
+        let existing_caps = if prof_bytes.len() >= 16 {
+            read_u64_be(&prof_bytes, 8)
+        } else {
+            0
+        };
+
+        if !existing_active
+            || (existing_caps & self.cfg.capabilities_mask) != self.cfg.capabilities_mask
+            || existing_slot != (slot % 5)
+        {
+            let merged_caps = existing_caps | self.cfg.capabilities_mask;
+            let label = format!("SuperOracle-Slot{}", slot % 5);
+            info!(
+                "Upserting reporter 0x{} in OracleRegistry (slot={}, caps=0x{:x})…",
+                hex::encode(my_identity.as_bytes()),
+                slot % 5,
+                merged_caps
+            );
+            let reg_cd = encode_call(
+                "registerReporter(uint64,uint64,string)",
+                &[
+                    AbiArg::U64(merged_caps),
+                    AbiArg::U64((slot % 5) as u64),
+                    AbiArg::Str(&label),
+                ],
+            );
+            self.rpc
+                .execute_via_identity(signer, my_identity, oracle_registry, &reg_cd, &[id_reg])
+                .await?;
         }
 
-        // 2. Check staked bond on SuperOracle
+        // 2. Check staked PUSD bond on SuperOracle
         let stake_cd = encode_call("getReporterStake(address)", &[AbiArg::Address(my_identity)]);
         let stake_b = unwrap_abi_bytes(&self.rpc.eth_call(super_oracle, &stake_cd).await?)?;
         let mut staked = if stake_b.len() >= 8 {
@@ -203,7 +348,10 @@ impl SuperOracleDaemon {
             let bond_escrow =
                 decode_address_word(&self.rpc.eth_call(super_oracle, &esc_cd).await?);
 
-            info!("Claiming initial reporter bond on SuperOracle…");
+            info!(
+                "Claiming initial reporter bond on SuperOracle for 0x{}…",
+                hex::encode(my_identity.as_bytes())
+            );
             let claim_cd = encode_call("claimAndStakeDemoBond()", &[]);
             if self
                 .rpc
@@ -226,87 +374,9 @@ impl SuperOracleDaemon {
         Ok(staked)
     }
 
-    /// Executes a single stateless sync + fetch + attest cycle (`--once` or per-interval tick).
-    pub async fn tick_once(&mut self) -> Result<usize> {
-        let (oracle_registry, super_oracle) = self.resolve_contracts().await?;
-        let my_identity = self.resolve_reporter_identity(oracle_registry).await?;
-        let staked = self
-            .ensure_reporter_ready(oracle_registry, super_oracle, my_identity)
-            .await?;
-
-        let id_reg = decode_address_word(
-            &self
-                .rpc
-                .eth_call(oracle_registry, &encode_call("identityRegistry()", &[]))
-                .await?,
-        );
-
-        let feeds_cd = encode_call(
-            "getActiveFeedsForReporter(address,uint64,uint64)",
-            &[
-                AbiArg::Address(my_identity),
-                AbiArg::U64(0),
-                AbiArg::U64(32),
-            ],
-        );
-        let feeds_hex = self.rpc.eth_call(oracle_registry, &feeds_cd).await?;
-        let (cur_blk, feeds) = decode_assigned_feeds_hex(&feeds_hex)?;
-
-        let signer = self
-            .signer
-            .as_ref()
-            .ok_or_else(|| anyhow!("missing signer"))?
-            .clone();
-
-        let mut submitted_now = 0usize;
-        for feed in &feeds {
-            if !feed.due_now {
-                continue;
-            }
-            match self.submit_single_feed(&signer, my_identity, id_reg, cur_blk, feed).await {
-                Ok(tx_hash) => {
-                    submitted_now += 1;
-                    info!(
-                        "✓ Sealed [{}] '{}' -> tx {}",
-                        feed.connector.code_str(),
-                        feed.label,
-                        tx_hash
-                    );
-                }
-                Err(e) => {
-                    warn!(
-                        "⚠ Skipped feed '{}' ({}): {e}",
-                        feed.label,
-                        feed.connector.code_str()
-                    );
-                }
-            }
-        }
-
-        if let Ok(mut snap) = self.snapshot.lock() {
-            snap.last_chain_block = cur_blk;
-            snap.oracle_registry = format!("0x{}", hex::encode(oracle_registry.as_bytes()));
-            snap.super_oracle = format!("0x{}", hex::encode(super_oracle.as_bytes()));
-            snap.reporter_identity = format!("0x{}", hex::encode(my_identity.as_bytes()));
-            snap.staked_bond_units = staked;
-            snap.active_feeds_count = feeds.len();
-            snap.total_submissions_session += submitted_now as u64;
-        }
-        Ok(submitted_now)
-    }
-
-    async fn submit_single_feed(
-        &self,
-        signer: &OracleSigner,
-        my_identity: H160,
-        id_reg: H160,
-        cur_blk: u64,
-        feed: &AssignedFeed,
-    ) -> Result<String> {
-        let obs = self.hub.fetch_for_feed(feed).await?;
+    fn build_feed_calldata(cur_blk: u64, feed: &AssignedFeed, obs: &crate::types::ObservationReport) -> Vec<u8> {
         let fid_bytes: [u8; 32] = feed.feed_id.into();
-
-        let inner_cd = match obs.value {
+        match obs.value {
             ObservationValue::Scalar {
                 value_x100,
                 covariates_packed,
@@ -354,33 +424,213 @@ impl SuperOracleDaemon {
                     AbiArg::Bytes32(obs.raw_digest),
                 ],
             ),
-        };
+        }
+    }
 
-        self.rpc
-            .execute_via_identity(
-                signer,
-                my_identity,
-                feed.target_oracle,
-                &inner_cd,
-                &[id_reg, feed.target_oracle],
+    async fn tick_single_worker(
+        &self,
+        oracle_registry: H160,
+        super_oracle: H160,
+        id_reg: H160,
+        slot: usize,
+        signer: &OracleSigner,
+        my_identity: H160,
+        hub: &ConnectorHub,
+    ) -> Result<(u64, u64, usize, usize)> {
+        let staked = self
+            .ensure_worker_ready(oracle_registry, super_oracle, id_reg, signer, my_identity, slot)
+            .await?;
+        let (cur_blk, feeds) = self
+            .fetch_all_active_feeds(oracle_registry, my_identity)
+            .await?;
+
+        let due_feeds: Vec<AssignedFeed> = feeds.iter().filter(|f| f.due_now).cloned().collect();
+        let mut submitted_now = 0usize;
+
+        // Fetch external HTTP APIs concurrently in chunks of 4 and pipeline consecutive nonces per block
+        for chunk in due_feeds.chunks(4) {
+            let mut join_handles = Vec::with_capacity(chunk.len());
+            for f in chunk {
+                let h = hub.clone();
+                let fc = f.clone();
+                join_handles.push(tokio::spawn(async move {
+                    let res = h.fetch_for_feed(&fc).await;
+                    (fc, res)
+                }));
+            }
+
+            let mut prepared: Vec<(AssignedFeed, String, Vec<u8>)> = Vec::new();
+            for jh in join_handles {
+                if let Ok((f, res)) = jh.await {
+                    match res {
+                        Ok(obs) => {
+                            let cd = Self::build_feed_calldata(cur_blk, &f, &obs);
+                            prepared.push((f, obs.source_name, cd));
+                        }
+                        Err(e) => {
+                            warn!(
+                                "⚠ [Slot {}] Skipped feed '{}' ({}): {e}",
+                                slot % 5,
+                                f.label,
+                                f.connector.code_str()
+                            );
+                        }
+                    }
+                }
+            }
+
+            if prepared.is_empty() {
+                continue;
+            }
+
+            let batch_calls: Vec<(H160, Vec<u8>, Vec<H160>)> = prepared
+                .iter()
+                .map(|(f, _src, cd)| (f.target_oracle, cd.clone(), vec![id_reg, f.target_oracle]))
+                .collect();
+
+            match self
+                .rpc
+                .execute_batch_via_identity(signer, my_identity, &batch_calls)
+                .await
+            {
+                Ok(hashes) => {
+                    for ((f, src, _cd), tx_hash) in prepared.iter().zip(hashes.iter()) {
+                        submitted_now += 1;
+                        info!(
+                            "✓ [Slot {} | {}] Sealed [{}] '{}' -> tx {}",
+                            slot % 5,
+                            src,
+                            f.connector.code_str(),
+                            f.label,
+                            tx_hash
+                        );
+                    }
+                }
+                Err(_) => {
+                    // Fallback to individual submission if batch window contended
+                    for (f, src, cd) in &prepared {
+                        if let Ok(tx_hash) = self
+                            .rpc
+                            .execute_via_identity(
+                                signer,
+                                my_identity,
+                                f.target_oracle,
+                                cd,
+                                &[id_reg, f.target_oracle],
+                            )
+                            .await
+                        {
+                            submitted_now += 1;
+                            info!(
+                                "✓ [Slot {} | {}] Sealed [{}] '{}' -> tx {}",
+                                slot % 5,
+                                src,
+                                f.connector.code_str(),
+                                f.label,
+                                tx_hash
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok((cur_blk, staked, feeds.len(), submitted_now))
+    }
+
+    /// Executes a single stateless sync + fetch + attest cycle (`--once` or per-interval tick).
+    pub async fn tick_once(&mut self) -> Result<usize> {
+        if self.cfg.auto_seed_catalog && !self.seeded_catalog {
+            let n = self.seed_curated_feeds(DEFAULT_CURATED_FEEDS).await?;
+            if n > 0 {
+                info!("Auto-seeded {n} curated multi-domain feeds into OracleRegistry.");
+            }
+            self.seeded_catalog = true;
+        }
+
+        let (oracle_registry, super_oracle) = self.resolve_contracts().await?;
+        let id_reg = decode_address_word(
+            &self
+                .rpc
+                .eth_call(oracle_registry, &encode_call("identityRegistry()", &[]))
+                .await?,
+        );
+
+        let primary_signer = self
+            .signer
+            .as_ref()
+            .ok_or_else(|| anyhow!("missing signer"))?
+            .clone();
+        let primary_id = self
+            .resolve_identity_for_signer(oracle_registry, &primary_signer, self.cfg.identity_override)
+            .await?;
+
+        // Run primary + optional extra quorum slot workers concurrently across distinct EOAs!
+        let mut extra_tasks = Vec::new();
+        for (slot, w_signer, w_id_ovr, w_hub) in self.extra_workers.clone() {
+            let wid = self
+                .resolve_identity_for_signer(oracle_registry, &w_signer, w_id_ovr)
+                .await?;
+            let sub_daemon = SuperOracleDaemon {
+                cfg: self.cfg.clone(),
+                rpc: self.rpc.clone(),
+                signer: Some(w_signer.clone()),
+                hub: w_hub.clone(),
+                extra_workers: Vec::new(),
+                snapshot: self.snapshot.clone(),
+                seeded_catalog: true,
+            };
+            extra_tasks.push(tokio::spawn(async move {
+                sub_daemon
+                    .tick_single_worker(
+                        oracle_registry,
+                        super_oracle,
+                        id_reg,
+                        slot,
+                        &w_signer,
+                        wid,
+                        &w_hub,
+                    )
+                    .await
+            }));
+        }
+
+        let (cur_blk, staked, feed_cnt, mut total_submitted) = self
+            .tick_single_worker(
+                oracle_registry,
+                super_oracle,
+                id_reg,
+                self.cfg.agency_slot,
+                &primary_signer,
+                primary_id,
+                &self.hub,
             )
-            .await
+            .await?;
+
+        for task in extra_tasks {
+            if let Ok(Ok((_blk, _st, _fc, sub_n))) = task.await {
+                total_submitted += sub_n;
+            }
+        }
+
+        if let Ok(mut snap) = self.snapshot.lock() {
+            snap.last_chain_block = cur_blk;
+            snap.oracle_registry = format!("0x{}", hex::encode(oracle_registry.as_bytes()));
+            snap.super_oracle = format!("0x{}", hex::encode(super_oracle.as_bytes()));
+            snap.reporter_identity = format!("0x{}", hex::encode(primary_id.as_bytes()));
+            snap.staked_bond_units = staked;
+            snap.active_feeds_count = feed_cnt;
+            snap.total_submissions_session += total_submitted as u64;
+        }
+        Ok(total_submitted)
     }
 
     pub async fn print_onchain_status(&self) -> Result<()> {
         let (oracle_registry, super_oracle) = self.resolve_contracts().await?;
-        let feeds_cd = encode_call(
-            "getActiveFeedsForReporter(address,uint64,uint64)",
-            &[
-                AbiArg::Address(H160::zero()),
-                AbiArg::U64(0),
-                AbiArg::U64(32),
-            ],
-        );
-        let feeds_hex = self.rpc.eth_call(oracle_registry, &feeds_cd).await?;
-        let (cur_blk, feeds) = decode_assigned_feeds_hex(&feeds_hex)?;
+        let (cur_blk, feeds) = self
+            .fetch_all_active_feeds(oracle_registry, H160::zero())
+            .await?;
 
-        println!("=== SuperLexicon Stateless SuperOracle Status ===");
+        println!("=== SuperLexicon Stateless SuperOracle Status (15 Domains) ===");
         println!("  RPC Endpoint    : {}", self.rpc.rpc_url());
         println!("  Chain Height    : #{cur_blk}");
         println!(
@@ -399,17 +649,50 @@ impl SuperOracleDaemon {
                 &[AbiArg::Bytes32(f.feed_id.into())],
             );
             let st = decode_feed_state_hex(&self.rpc.eth_call(f.target_oracle, &st_cd).await?)?;
-            println!(
-                "  • [{}] {} (quorum={}, cadence={}b) -> active_reps={} seq=#{} median_x100={} spread_x100={}",
-                f.connector.code_str(),
-                f.label,
-                f.quorum_m,
-                f.cadence_blocks,
-                st.active_count,
-                st.seq,
-                st.median_scalar_x100,
-                st.spread_x100
-            );
+            match f.schema {
+                FeedSchema::ScalarI64Stream => {
+                    println!(
+                        "  • [{:<18}] {} (quorum={}, cad={}b) -> reps={}/{} seq=#{} median_x100={} spread_x100={}",
+                        f.connector.code_str(),
+                        f.label,
+                        f.quorum_m,
+                        f.cadence_blocks,
+                        st.active_count,
+                        st.slot_count,
+                        st.seq,
+                        st.median_scalar_x100,
+                        st.spread_x100
+                    );
+                }
+                FeedSchema::DiscreteOutcome => {
+                    println!(
+                        "  • [{:<18}] {} (quorum={}, cad={}b) -> reps={}/{} seq=#{} outcome={} score={}:{}",
+                        f.connector.code_str(),
+                        f.label,
+                        f.quorum_m,
+                        f.cadence_blocks,
+                        st.active_count,
+                        st.slot_count,
+                        st.seq,
+                        st.consensus_outcome,
+                        st.consensus_score_a,
+                        st.consensus_score_b
+                    );
+                }
+                FeedSchema::Bytes32Digest => {
+                    println!(
+                        "  • [{:<18}] {} (quorum={}, cad={}b) -> reps={}/{} seq=#{} root=0x{}…",
+                        f.connector.code_str(),
+                        f.label,
+                        f.quorum_m,
+                        f.cadence_blocks,
+                        st.active_count,
+                        st.slot_count,
+                        st.seq,
+                        &hex::encode(st.consensus_digest.as_bytes())[..16]
+                    );
+                }
+            }
         }
         Ok(())
     }

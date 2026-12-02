@@ -7,29 +7,33 @@ use anyhow::{bail, Result};
 use tokio::sync::watch;
 
 use superoracle::banking::{init_banking_gateway, BankingDaemonConfig};
+use superoracle::catalog::DEFAULT_CURATED_FEEDS;
 use superoracle::chain::{parse_h160, OracleSigner, DEFAULT_CHAIN_ID};
-use superoracle::daemon::{DaemonConfig, SuperOracleDaemon};
+use superoracle::daemon::{DaemonConfig, ExtraSlotWorker, SuperOracleDaemon};
 use superoracle::types::{CAP_ALL_PUBLIC, CAP_BANKING_ACQUIRING};
 
 fn print_usage() {
     println!(
         "\
-SuperOracle — Universal External-Systems Gateway & Stateless Multi-Domain BFT Oracle
+SuperOracle — Universal External-Systems Gateway & Stateless 15-Domain BFT Oracle
 
 USAGE:
   superoracle status  [--rpc <URL>] [--oracle-registry <0x...>]
+  superoracle seed    [--rpc <URL>] [--key <HEX> | --seed-tag <TAG>] [--identity <0x...>]
   superoracle run     [--rpc <URL>] [--key <HEX> | --seed-tag <TAG>] [--identity <0x...>]
-                      [--slot <0..4>] [--caps <MASK>] [--once] [--status-port <PORT>]
+                      [--slot <0..4>] [--quorum-slots <s1,s2,...>] [--quorum-seed-tags <t1,t2,...>]
+                      [--auto-seed] [--no-crosscheck] [--caps <MASK>] [--once]
                       [--enable-banking | --banking-config <JSON_PATH>] [--listen <IP:PORT>]
-  superoracle banking [--config <JSON_PATH>] [--listen <IP:PORT>] [--rpc <URL>] [--state <SNAP_PATH>]
+  superoracle banking [--config <JSON_PATH>] [--listen <IP:PORT>] [--rpc <URL>] [--in-memory]
 
 MODES:
-  status   Query live OracleRegistry & SuperOracle BFT feeds on-chain (zero keys or DB required)
-  run      Run stateless BFT feed connectors (Weather, Seismic, Flood, Marine, FX, Sports, Webhook)
-           and optionally co-host the Banking & Payment Acquiring reconciliation gateway
-  banking  Run the Multi-Entity Commercial Banking & Payment Acquiring Gateway (Airwallex,
-           CONNECT2OCBC 7 APIs, ISO 20022, Stripe) bridging into AssetLedger, AccountingLedger,
-           RewardVoucher, SuperOracle, and internal HFS subroutines
+  status   Query live OracleRegistry & SuperOracle BFT feeds across all 15 public data domains
+  seed     Idempotently bootstrap the 30 curated multi-domain feeds into OracleRegistry
+  run      Run stateless BFT feed connectors (Weather, Seismic, Flood, Marine, FX, Sports,
+           Webhook, Yahoo/CNBC Equities & Commodities, Live ADS-B/ICAO/FAA Flights, Crypto,
+           US Treasury/Macro, Air Quality, Grid Carbon/Solar, Space Weather, Transit/Maritime)
+           and optionally co-host the Banking & Payment Acquiring gateway in one binary
+  banking  Run only the Multi-Entity Commercial Banking & Payment Acquiring Gateway
 "
     );
 }
@@ -127,6 +131,9 @@ async fn main() -> Result<()> {
     let mut cfg = DaemonConfig::default();
     let mut priv_key = env::var("SUPERORACLE_PRIVATE_KEY").ok();
     let mut seed_tag: Option<String> = None;
+    let mut quorum_slots_csv: Option<String> = None;
+    let mut quorum_seed_tags_csv: Option<String> = None;
+    let mut quorum_keys_csv: Option<String> = None;
     let mut run_once = false;
     let mut enable_banking = false;
     let mut banking_cfg_path: Option<String> = None;
@@ -157,6 +164,24 @@ async fn main() -> Result<()> {
                 if let Some(v) = args.get(idx) {
                     cfg.agency_slot = v.parse::<usize>()? % 5;
                 }
+            }
+            "--quorum-slots" => {
+                idx += 1;
+                quorum_slots_csv = args.get(idx).cloned();
+            }
+            "--quorum-seed-tags" => {
+                idx += 1;
+                quorum_seed_tags_csv = args.get(idx).cloned();
+            }
+            "--quorum-keys" => {
+                idx += 1;
+                quorum_keys_csv = args.get(idx).cloned();
+            }
+            "--auto-seed" => {
+                cfg.auto_seed_catalog = true;
+            }
+            "--no-crosscheck" => {
+                cfg.crosscheck = false;
             }
             "--caps" => {
                 idx += 1;
@@ -235,10 +260,59 @@ async fn main() -> Result<()> {
     } else if let Some(tag) = seed_tag {
         OracleSigner::from_seed_tag(&tag, DEFAULT_CHAIN_ID)?
     } else {
-        bail!("missing reporter key for `run` mode (provide --key <HEX>, SUPERORACLE_PRIVATE_KEY, or --seed-tag <TAG>)");
+        bail!("missing reporter key (provide --key <HEX>, SUPERORACLE_PRIVATE_KEY, or --seed-tag <TAG>)");
     };
 
     let mut daemon = SuperOracleDaemon::new(cfg.clone(), Some(signer));
+
+    if mode == "seed" {
+        let n = daemon.seed_curated_feeds(DEFAULT_CURATED_FEEDS).await?;
+        println!(
+            "SuperOracle catalog seed complete ({n} new feed(s) registered out of {} curated feeds).",
+            DEFAULT_CURATED_FEEDS.len()
+        );
+        return Ok(());
+    }
+
+    // Optional multi-slot quorum workers inside the single `superoracle` binary
+    if let Some(slots_str) = quorum_slots_csv {
+        let slots: Vec<usize> = slots_str
+            .split(',')
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().parse::<usize>().map(|v| v % 5))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut extra_signers = Vec::new();
+        if let Some(keys_str) = quorum_keys_csv {
+            for k in keys_str.split(',').filter(|s| !s.trim().is_empty()) {
+                extra_signers.push(OracleSigner::from_hex(k.trim(), DEFAULT_CHAIN_ID)?);
+            }
+        } else if let Some(tags_str) = quorum_seed_tags_csv {
+            for t in tags_str.split(',').filter(|s| !s.trim().is_empty()) {
+                extra_signers.push(OracleSigner::from_seed_tag(t.trim(), DEFAULT_CHAIN_ID)?);
+            }
+        }
+
+        if extra_signers.len() != slots.len() {
+            bail!(
+                "--quorum-slots count ({}) must match --quorum-keys or --quorum-seed-tags count ({})",
+                slots.len(),
+                extra_signers.len()
+            );
+        }
+
+        let workers: Vec<ExtraSlotWorker> = slots
+            .into_iter()
+            .zip(extra_signers.into_iter())
+            .map(|(agency_slot, signer)| ExtraSlotWorker {
+                agency_slot,
+                signer,
+                identity_override: None,
+            })
+            .collect();
+        daemon.add_extra_slot_workers(workers);
+    }
+
     if run_once {
         let n = daemon.tick_once().await?;
         println!("SuperOracle single-cycle complete ({n} feed report(s) sealed on-chain).");

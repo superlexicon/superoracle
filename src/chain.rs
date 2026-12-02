@@ -302,13 +302,15 @@ pub fn read_i32_be(b: &[u8], off: usize) -> i32 {
     i32::from_be_bytes(a)
 }
 
-/// Decodes `OracleRegistry.getActiveFeedsForReporter(address,uint64,uint64)` response.
-pub fn decode_assigned_feeds_hex(hex_str: &str) -> Result<(u64, Vec<AssignedFeed>)> {
+/// Decodes `OracleRegistry.getActiveFeedsForReporter(address,uint64,uint64)` response,
+/// returning `(current_block, total_matched, page_feeds)`.
+pub fn decode_assigned_feeds_page_hex(hex_str: &str) -> Result<(u64, u64, Vec<AssignedFeed>)> {
     let b = unwrap_abi_bytes(hex_str)?;
     if b.len() < 24 {
-        return Ok((0, Vec::new()));
+        return Ok((0, 0, Vec::new()));
     }
     let cur_blk = read_u64_be(&b, 0);
+    let total_matched = read_u64_be(&b, 8);
     let returned = read_u64_be(&b, 16) as usize;
     let mut pos = 24usize;
     let mut feeds = Vec::with_capacity(returned);
@@ -365,6 +367,12 @@ pub fn decode_assigned_feeds_hex(hex_str: &str) -> Result<(u64, Vec<AssignedFeed
             });
         }
     }
+    Ok((cur_blk, total_matched, feeds))
+}
+
+/// Decodes a single `OracleRegistry.getActiveFeedsForReporter` slice `(current_block, feeds)`.
+pub fn decode_assigned_feeds_hex(hex_str: &str) -> Result<(u64, Vec<AssignedFeed>)> {
+    let (cur_blk, _total, feeds) = decode_assigned_feeds_page_hex(hex_str)?;
     Ok((cur_blk, feeds))
 }
 
@@ -523,28 +531,32 @@ impl OracleRpcClient {
         Ok(v.as_str().unwrap_or("0x").to_string())
     }
 
-    pub async fn send_and_wait(&self, raw_tx_hex: &str, timeout: Duration) -> Result<String> {
-        let v = self.rpc("eth_sendRawTransaction", json!([raw_tx_hex])).await?;
-        let tx_hash = v
-            .as_str()
-            .ok_or_else(|| anyhow!("missing tx hash"))?
-            .to_string();
-
+    pub async fn wait_for_receipt(&self, tx_hash: &str, timeout: Duration) -> Result<()> {
         let t0 = Instant::now();
         while t0.elapsed() < timeout {
             let rcpt = self
-                .rpc("eth_getTransactionReceipt", json!([&tx_hash]))
+                .rpc("eth_getTransactionReceipt", json!([tx_hash]))
                 .await?;
             if !rcpt.is_null() {
                 let status = rcpt.get("status").and_then(|s| s.as_str()).unwrap_or("0x0");
                 if status == "0x1" {
-                    return Ok(tx_hash);
+                    return Ok(());
                 }
                 bail!("transaction {tx_hash} reverted on-chain (status={status})");
             }
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
         bail!("timed out waiting for receipt of {tx_hash}");
+    }
+
+    pub async fn send_and_wait(&self, raw_tx_hex: &str, timeout: Duration) -> Result<String> {
+        let v = self.rpc("eth_sendRawTransaction", json!([raw_tx_hex])).await?;
+        let tx_hash = v
+            .as_str()
+            .ok_or_else(|| anyhow!("missing tx hash"))?
+            .to_string();
+        self.wait_for_receipt(&tx_hash, timeout).await?;
+        Ok(tx_hash)
     }
 
     pub async fn execute_via_identity(
@@ -567,6 +579,43 @@ impl OracleRpcClient {
             &all_targets,
         )?;
         self.send_and_wait(&raw, Duration::from_secs(35)).await
+    }
+
+    /// Broadcasts a consecutive-nonce batch of `Identity.execute` transactions in a single block
+    /// window (`0` NonceGap) and awaits all receipts.
+    pub async fn execute_batch_via_identity(
+        &self,
+        signer: &OracleSigner,
+        identity_addr: H160,
+        calls: &[(H160, Vec<u8>, Vec<H160>)],
+    ) -> Result<Vec<String>> {
+        if calls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let base_nonce = self.get_nonce(signer.eoa_address()).await?;
+        let mut tx_hashes = Vec::with_capacity(calls.len());
+        for (i, (target_hfs, inner_cd, extra_targets)) in calls.iter().enumerate() {
+            let outer = encode_identity_execute(*target_hfs, inner_cd);
+            let mut all_targets = vec![identity_addr, *target_hfs];
+            all_targets.extend_from_slice(extra_targets);
+            let raw = signer.sign_ordered_tx(
+                base_nonce + i as u64,
+                Some(identity_addr),
+                &outer,
+                1_800_000,
+                &all_targets,
+            )?;
+            let v = self.rpc("eth_sendRawTransaction", json!([raw])).await?;
+            let tx_hash = v
+                .as_str()
+                .ok_or_else(|| anyhow!("missing tx hash"))?
+                .to_string();
+            tx_hashes.push(tx_hash);
+        }
+        for txh in &tx_hashes {
+            self.wait_for_receipt(txh, Duration::from_secs(45)).await?;
+        }
+        Ok(tx_hashes)
     }
 
     fn encode_hfs_type_id(type_name: &str) -> [u8; 32] {

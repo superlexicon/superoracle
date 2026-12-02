@@ -1,5 +1,5 @@
 [Unit]
-Description=SuperLexicon Universal SuperOracle (BFT Feeds + Banking & Payment Acquiring Gateway)
+Description=SuperLexicon Universal SuperOracle (15-Domain BFT Feeds + Banking & Acquiring Gateway)
 After=network-online.target
 Wants=network-online.target
 
@@ -8,7 +8,7 @@ Type=simple
 User=superoracle
 Group=superoracle
 WorkingDirectory=/var/lib/superoracle
-ExecStart=/usr/local/bin/superoracle run --banking-config /etc/superoracle/config.json --listen 0.0.0.0:9088
+ExecStart=/usr/local/bin/superoracle run --rpc http://127.0.0.1:8545 --slot 0 --auto-seed --banking-config /etc/superoracle/config.json --listen 0.0.0.0:9088
 Restart=always
 RestartSec=5
 NoNewPrivileges=true

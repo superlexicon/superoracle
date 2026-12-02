@@ -1,9 +1,9 @@
 [package]
 name = "superoracle"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "Universal External-Systems Gateway & Stateless Multi-Domain BFT SuperOracle for SuperLexicon HFS (WMO Weather, FDSN Seismic, GloFAS Flood, FX, Sports, Webhooks, ISO 20022 / CONNECT2OCBC / Airwallex / Stripe Banking & Acquiring)"
+description = "Universal External-Systems Gateway & Stateless 15-Domain BFT SuperOracle for SuperLexicon HFS (Yahoo Finance, Weather/NWS/NEA, Live ADS-B/ICAO/FAA Flights, Crypto, Macro, Air Quality, Grid Carbon, Space Weather, Transit/Maritime, plus ISO 20022 / CONNECT2OCBC / Airwallex / Stripe Banking & Acquiring)"
 repository = "https://github.com/superlexicon/superoracle"
 
 [[bin]]

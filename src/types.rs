@@ -13,8 +13,18 @@ pub const CAP_MARINE_SURGE: u64 = 1 << 3;
 pub const CAP_FX_SPOT: u64 = 1 << 4;
 pub const CAP_SPORTS_EVENTS: u64 = 1 << 5;
 pub const CAP_WEBHOOK_DIGEST: u64 = 1 << 6;
-pub const CAP_BANKING_ACQUIRING: u64 = 1 << 7;
-pub const CAP_ALL_PUBLIC: u64 = 0x7F;
+pub const CAP_EQUITIES_YAHOO: u64 = 1 << 7;
+pub const CAP_AVIATION_FLIGHTS: u64 = 1 << 8;
+pub const CAP_CRYPTO_MARKET: u64 = 1 << 9;
+pub const CAP_MACRO_RATES: u64 = 1 << 10;
+pub const CAP_AIR_ENVIRONMENTAL: u64 = 1 << 11;
+pub const CAP_ENERGY_GRID_CARBON: u64 = 1 << 12;
+pub const CAP_SPACE_WEATHER_RF: u64 = 1 << 13;
+pub const CAP_SHIPPING_TRANSIT: u64 = 1 << 14;
+pub const CAP_BANKING_ACQUIRING: u64 = 1 << 15;
+
+/// Bitmask enabling all 15 public real-world data connector categories (`bits 0..=14`).
+pub const CAP_ALL_PUBLIC: u64 = 0x7FFF;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
@@ -45,6 +55,14 @@ pub enum ConnectorKind {
     FxSpot = 5,
     SportsEvents = 6,
     WebhookDigest = 7,
+    EquitiesYahoo = 8,
+    AviationFlights = 9,
+    CryptoMarket = 10,
+    MacroRates = 11,
+    AirEnvironmental = 12,
+    EnergyGridCarbon = 13,
+    SpaceWeatherRf = 14,
+    ShippingTransit = 15,
 }
 
 impl ConnectorKind {
@@ -57,6 +75,14 @@ impl ConnectorKind {
             5 => Some(Self::FxSpot),
             6 => Some(Self::SportsEvents),
             7 => Some(Self::WebhookDigest),
+            8 => Some(Self::EquitiesYahoo),
+            9 => Some(Self::AviationFlights),
+            10 => Some(Self::CryptoMarket),
+            11 => Some(Self::MacroRates),
+            12 => Some(Self::AirEnvironmental),
+            13 => Some(Self::EnergyGridCarbon),
+            14 => Some(Self::SpaceWeatherRf),
+            15 => Some(Self::ShippingTransit),
             _ => None,
         }
     }
@@ -74,6 +100,14 @@ impl ConnectorKind {
             Self::FxSpot => "FX_SPOT",
             Self::SportsEvents => "SPORTS_EVENTS",
             Self::WebhookDigest => "WEBHOOK_DIGEST",
+            Self::EquitiesYahoo => "EQUITIES_YAHOO",
+            Self::AviationFlights => "AVIATION_FLIGHTS",
+            Self::CryptoMarket => "CRYPTO_MARKET",
+            Self::MacroRates => "MACRO_RATES",
+            Self::AirEnvironmental => "AIR_ENVIRONMENTAL",
+            Self::EnergyGridCarbon => "ENERGY_GRID_CARBON",
+            Self::SpaceWeatherRf => "SPACE_WEATHER_RF",
+            Self::ShippingTransit => "SHIPPING_TRANSIT",
         }
     }
 }

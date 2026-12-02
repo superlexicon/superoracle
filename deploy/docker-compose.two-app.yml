@@ -1,0 +1,47 @@
+# Strict Two-App SuperLexicon Production Stack:
+#   1. `superlexicon-app` — Consensus/Repeater Node + Wasmtime VM + In-Node Sharded Simulator + Web/RPC
+#   2. `superoracle`      — Universal 15-Domain Public BFT Feeds + Banking & Payment Acquiring Gateway
+#
+# Zero external databases (0 Postgres / 0 SQLite / 0 Redis) and zero auxiliary microservices.
+
+version: "3.9"
+
+services:
+  superlexicon-node:
+    image: superlexicon/node:latest
+    container_name: superlexicon-node
+    restart: unless-stopped
+    ports:
+      - "8545:8545"
+      - "8080:8080"
+    volumes:
+      - ./node-data:/app/data
+    environment:
+      - RUST_LOG=info
+
+  superoracle:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: superoracle
+    restart: unless-stopped
+    depends_on:
+      - superlexicon-node
+    ports:
+      - "9088:9088"
+    volumes:
+      - ./config.json:/etc/superoracle/config.json:ro
+    environment:
+      - RUST_LOG=info
+      - SUPERORACLE_PRIVATE_KEY=${SUPERORACLE_PRIVATE_KEY}
+    command:
+      - "run"
+      - "--rpc"
+      - "http://superlexicon-node:8545"
+      - "--slot"
+      - "${SUPERORACLE_SLOT:-0}"
+      - "--auto-seed"
+      - "--banking-config"
+      - "/etc/superoracle/config.json"
+      - "--listen"
+      - "0.0.0.0:9088"

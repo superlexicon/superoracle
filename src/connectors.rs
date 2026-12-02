@@ -1,8 +1,15 @@
-//! Modular Multi-Agency External Data Connectors for `superoracle` (`Zero Local DB`, RAM TTL Cache).
+//! Modular 15-Domain Multi-Agency External Data Connectors for `superoracle` (`Zero Local DB`, RAM TTL Cache).
 //!
-//! Each connector maps `agency_slot` (`0..4`) to an independent upstream scientific, financial, or
-//! sports agency/network so 5 independent `superoracle` operators naturally form a diverse 3-of-5
-//! BFT quorum with cryptographic `keccak256(raw_http_body)` payload digests.
+//! Architectural Guarantees:
+//! 1. **Agency-Slot Diversity (`0..4`)**: Maps each `agency_slot` to an independent upstream scientific,
+//!    aviation, market, macro, environmental, energy, or transit provider so 3-of-5 `superoracle`
+//!    reporters naturally form a diverse BFT quorum on-chain in `SuperOracle` HFS.
+//! 2. **Per-Instance Multi-Source Sanity Guard (`crosscheck`)**: Before signing a report, market &
+//!    index connectors can cross-check a secondary independent upstream provider (falling back to a
+//!    3-source median if a single Web2 endpoint glitches), protecting honest operators from outlier
+//!    slashing even before on-chain M-of-N BFT aggregation.
+//! 3. **Cryptographic Provenance**: Hashes every raw upstream payload (`keccak256(raw_http_body)`)
+//!    into `raw_digest` for on-chain auditability.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -16,6 +23,9 @@ use serde_json::Value;
 
 use crate::chain::keccak256;
 use crate::types::{AssignedFeed, ConnectorKind, ObservationReport, ObservationValue};
+
+const USER_AGENT_STR: &str =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
 const WMO_MODELS: [(&str, &str); 5] = [
     ("ECMWF-IFS", "ecmwf_ifs025"),
@@ -49,6 +59,36 @@ const MARINE_MODELS: [(&str, &str); 5] = [
     ("ERA5-OCN", "best_match"),
 ];
 
+fn percent_encode_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn parse_clean_f64(s: &str) -> Option<f64> {
+    let cleaned: String = s
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        cleaned.parse::<f64>().ok()
+    }
+}
+
+fn median3(mut a: [f64; 3]) -> f64 {
+    a.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+    a[1]
+}
+
 #[derive(Deserialize, Default)]
 struct GeoParams {
     #[serde(default)]
@@ -59,6 +99,12 @@ struct GeoParams {
     metric_kind: u8,
     #[serde(default = "default_radius_km")]
     radius_km: f64,
+    #[serde(default)]
+    source_mode: String, // "", "noaa_nws", "sg_nea"
+    #[serde(default)]
+    station_id: String, // e.g., "KNYC", "S109"
+    #[serde(default)]
+    usgs_site: String, // e.g., "01646500"
 }
 fn default_metric_one() -> u8 {
     1
@@ -83,13 +129,13 @@ fn default_quote_sgd() -> String {
     "SGD".to_string()
 }
 fn default_fx_scale() -> u8 {
-    4 // e.g., USD/SGD 1.3482 -> 13482 (x10^4)
+    4
 }
 
 #[derive(Deserialize, Default)]
 struct SportsParams {
     #[serde(default = "default_espn_sport")]
-    sport_path: String, // e.g., "soccer/eng.1" or "soccer/fifa.world"
+    sport_path: String,
     #[serde(default)]
     event_id: String,
 }
@@ -105,6 +151,138 @@ struct WebhookParams {
     json_pointer: String,
 }
 
+#[derive(Deserialize, Default)]
+struct EquityParams {
+    #[serde(default = "default_gspc")]
+    symbol: String, // Yahoo Finance ticker: "^GSPC", "GC=F", "AAPL", "BZ=F", "^STI"
+    #[serde(default)]
+    cnbc_symbol: String, // Optional CNBC ticker for independent cross-check: ".SPX", "@GC.1", "AAPL"
+    #[serde(default = "default_two_decimals")]
+    decimals: u8,
+}
+fn default_gspc() -> String {
+    "^GSPC".to_string()
+}
+fn default_two_decimals() -> u8 {
+    2
+}
+
+#[derive(Deserialize, Default)]
+struct AviationParams {
+    #[serde(default = "default_icao_wsss")]
+    icao: String, // e.g. "WSSS", "KJFK", "EGLL"
+    #[serde(default)]
+    faa_code: String, // e.g. "JFK", "SFO", "ORD"
+    #[serde(default = "default_changi_lat")]
+    lat: f64,
+    #[serde(default = "default_changi_lon")]
+    lon: f64,
+    #[serde(default = "default_radius_nm")]
+    radius_nm: f64,
+    #[serde(default = "default_aviation_metric")]
+    metric: String, // "movements" | "arrivals" | "departures" | "terminal_total"
+}
+fn default_icao_wsss() -> String {
+    "WSSS".to_string()
+}
+fn default_changi_lat() -> f64 {
+    1.3644
+}
+fn default_changi_lon() -> f64 {
+    103.9915
+}
+fn default_radius_nm() -> f64 {
+    30.0
+}
+fn default_aviation_metric() -> String {
+    "movements".to_string()
+}
+
+#[derive(Deserialize, Default)]
+struct CryptoParams {
+    #[serde(default = "default_btc")]
+    base: String, // "BTC", "ETH", "SOL"
+    #[serde(default = "default_base_usd")]
+    quote: String, // "USD"
+    #[serde(default)]
+    coingecko_id: String, // "bitcoin", "ethereum", "solana"
+    #[serde(default = "default_two_decimals")]
+    decimals: u8,
+}
+fn default_btc() -> String {
+    "BTC".to_string()
+}
+
+#[derive(Deserialize, Default)]
+struct MacroParams {
+    #[serde(default = "default_macro_kind")]
+    kind: String, // "us_tbill" | "us_10y" | "worldbank_cpi" | "boc_fx_cad"
+    #[serde(default = "default_usa")]
+    country: String,
+    #[serde(default = "default_tnx")]
+    symbol: String,
+}
+fn default_macro_kind() -> String {
+    "us_tbill".to_string()
+}
+fn default_usa() -> String {
+    "USA".to_string()
+}
+fn default_tnx() -> String {
+    "^TNX".to_string()
+}
+
+#[derive(Deserialize, Default)]
+struct AirParams {
+    #[serde(default = "default_changi_lat")]
+    lat: f64,
+    #[serde(default = "default_changi_lon")]
+    lon: f64,
+    #[serde(default)]
+    region: String, // "SG" enables NEA official PM2.5 station primary/cross-check
+    #[serde(default = "default_pm25_metric")]
+    metric: String, // "pm25" | "us_aqi" | "uv_index"
+}
+fn default_pm25_metric() -> String {
+    "pm25".to_string()
+}
+
+#[derive(Deserialize, Default)]
+struct EnergyParams {
+    #[serde(default = "default_energy_kind")]
+    kind: String, // "uk_grid_carbon" | "solar_ghi"
+    #[serde(default = "default_changi_lat")]
+    lat: f64,
+    #[serde(default = "default_changi_lon")]
+    lon: f64,
+}
+fn default_energy_kind() -> String {
+    "uk_grid_carbon".to_string()
+}
+
+#[derive(Deserialize, Default)]
+struct SpaceWeatherParams {
+    #[serde(default = "default_kp_metric")]
+    metric: String, // "kp_index" | "solar_wind_kms"
+}
+fn default_kp_metric() -> String {
+    "kp_index".to_string()
+}
+
+#[derive(Deserialize, Default)]
+struct TransitMaritimeParams {
+    #[serde(default = "default_transit_kind")]
+    kind: String, // "sg_lta_taxis" | "noaa_port_tide"
+    #[serde(default = "default_battery_station")]
+    station: String, // NOAA CO-OPS station e.g. "8518750" (NY Harbor)
+}
+fn default_transit_kind() -> String {
+    "sg_lta_taxis".to_string()
+}
+fn default_battery_station() -> String {
+    "8518750".to_string()
+}
+
 struct CacheItem {
     at: Instant,
     report: ObservationReport,
@@ -114,20 +292,26 @@ struct CacheItem {
 pub struct ConnectorHub {
     http: Client,
     agency_slot: usize,
+    crosscheck: bool,
     ttl: Duration,
     cache: Arc<Mutex<HashMap<String, CacheItem>>>,
 }
 
 impl ConnectorHub {
     pub fn new(agency_slot: usize, ttl: Duration) -> Self {
+        Self::with_crosscheck(agency_slot, ttl, true)
+    }
+
+    pub fn with_crosscheck(agency_slot: usize, ttl: Duration, crosscheck: bool) -> Self {
         let http = Client::builder()
             .timeout(Duration::from_secs(14))
-            .user_agent("SuperLexicon-SuperOracle/0.1 (https://superlexicon.org)")
+            .user_agent(USER_AGENT_STR)
             .build()
             .expect("build connector HTTP client");
         Self {
             http,
             agency_slot: agency_slot % 5,
+            crosscheck,
             ttl,
             cache: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -156,6 +340,18 @@ impl ConnectorHub {
             ConnectorKind::FxSpot => self.fetch_fx_spot(&feed.params_json).await?,
             ConnectorKind::SportsEvents => self.fetch_sports_event(&feed.params_json).await?,
             ConnectorKind::WebhookDigest => self.fetch_webhook_digest(&feed.params_json).await?,
+            ConnectorKind::EquitiesYahoo => self.fetch_equities_yahoo(&feed.params_json).await?,
+            ConnectorKind::AviationFlights => self.fetch_aviation_flights(&feed.params_json).await?,
+            ConnectorKind::CryptoMarket => self.fetch_crypto_market(&feed.params_json).await?,
+            ConnectorKind::MacroRates => self.fetch_macro_rates(&feed.params_json).await?,
+            ConnectorKind::AirEnvironmental => {
+                self.fetch_air_environmental(&feed.params_json).await?
+            }
+            ConnectorKind::EnergyGridCarbon => {
+                self.fetch_energy_grid_carbon(&feed.params_json).await?
+            }
+            ConnectorKind::SpaceWeatherRf => self.fetch_space_weather_rf(&feed.params_json).await?,
+            ConnectorKind::ShippingTransit => self.fetch_shipping_transit(&feed.params_json).await?,
         };
 
         if let Ok(mut guard) = self.cache.lock() {
@@ -170,10 +366,11 @@ impl ConnectorHub {
         Ok(report)
     }
 
-    async fn fetch_raw(&self, url: &str) -> Result<(String, [u8; 32], Value)> {
+    async fn fetch_raw_text(&self, url: &str) -> Result<(String, [u8; 32])> {
         let text = self
             .http
             .get(url)
+            .header("Accept", "application/json, application/xml, text/plain, */*")
             .send()
             .await
             .with_context(|| format!("GET {url} failed"))?
@@ -182,14 +379,80 @@ impl ConnectorHub {
             .text()
             .await?;
         let digest = keccak256(text.as_bytes());
-        let val: Value = serde_json::from_str(&text)
-            .with_context(|| format!("invalid JSON from {url}"))?;
+        Ok((text, digest))
+    }
+
+    async fn fetch_raw(&self, url: &str) -> Result<(String, [u8; 32], Value)> {
+        let (text, digest) = self.fetch_raw_text(url).await?;
+        let val: Value =
+            serde_json::from_str(&text).with_context(|| format!("invalid JSON from {url}"))?;
         Ok((text, digest, val))
     }
 
-    /// 1. Multi-Agency WMO Weather (`Open-Meteo` 5-model + physical 3h tendency packing + MET Norway failover)
+    /// 1. Multi-Agency Weather Services (`Open-Meteo` 5-model + `NOAA NWS` + `SG NEA` + `MET Norway`)
     async fn fetch_weather_wmo(&self, params_json: &str) -> Result<ObservationReport> {
         let p: GeoParams = serde_json::from_str(params_json).unwrap_or_default();
+
+        // Optional direct national weather service station mode (slot 0 & 2 hit national station first)
+        if p.source_mode == "noaa_nws" && !p.station_id.is_empty() && self.agency_slot % 2 == 0 {
+            let nws_url = format!(
+                "https://api.weather.gov/stations/{}/observations/latest",
+                p.station_id.trim()
+            );
+            if let Ok((_raw, digest, j)) = self.fetch_raw(&nws_url).await {
+                if let Some(temp_c) = j.pointer("/properties/temperature/value").and_then(Value::as_f64) {
+                    let wind_kmh = j
+                        .pointer("/properties/windSpeed/value")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(10.0);
+                    let press_hpa = j
+                        .pointer("/properties/barometricPressure/value")
+                        .and_then(Value::as_f64)
+                        .map(|pa| pa / 100.0)
+                        .unwrap_or(1013.2);
+                    let primary_val = match p.metric_kind {
+                        2 | 5 => wind_kmh,
+                        6 => press_hpa,
+                        _ => temp_c,
+                    };
+                    let c0 = ((temp_c + 100.0) * 10.0).round().clamp(0.0, 65535.0) as u64;
+                    let c2 = (wind_kmh * 10.0).round().clamp(0.0, 65535.0) as u64;
+                    let c3 = (press_hpa * 10.0).round().clamp(0.0, 65535.0) as u64;
+                    return Ok(ObservationReport {
+                        source_name: format!("NOAA-NWS-{}", p.station_id.trim()),
+                        value: ObservationValue::Scalar {
+                            value_x100: (primary_val * 100.0).round() as i64,
+                            covariates_packed: (c0 << 48) | (c2 << 16) | c3,
+                        },
+                        raw_digest: digest,
+                    });
+                }
+            }
+        }
+
+        if p.source_mode == "sg_nea" && self.agency_slot % 2 == 1 {
+            let nea_url = "https://api-open.data.gov.sg/v2/real-time/api/air-temperature";
+            if let Ok((_raw, digest, j)) = self.fetch_raw(nea_url).await {
+                if let Some(arr) = j.pointer("/data/readings/0/data").and_then(Value::as_array) {
+                    let vals: Vec<f64> = arr
+                        .iter()
+                        .filter_map(|x| x.get("value").and_then(Value::as_f64))
+                        .collect();
+                    if !vals.is_empty() {
+                        let avg_t = vals.iter().sum::<f64>() / (vals.len() as f64);
+                        return Ok(ObservationReport {
+                            source_name: "SG-NEA-OBS".to_string(),
+                            value: ObservationValue::Scalar {
+                                value_x100: (avg_t * 100.0).round() as i64,
+                                covariates_packed: (((avg_t + 100.0) * 10.0).round() as u64) << 48,
+                            },
+                            raw_digest: digest,
+                        });
+                    }
+                }
+            }
+        }
+
         let (agency_name, model_code) = WMO_MODELS[self.agency_slot];
         let url = format!(
             "https://api.open-meteo.com/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m,precipitation,wind_speed_10m,wind_gusts_10m,surface_pressure&hourly=precipitation,wind_gusts_10m,temperature_2m,surface_pressure&past_days=1&forecast_days=3&models={}",
@@ -230,7 +493,6 @@ impl ConnectorHub {
                 _ => rain_72h,
             };
 
-            // Pack [temp_offset_x10: u16][rain72h_x10: u16][gust_x10: u16][dp_3h_signed_offset: u16]
             let c0 = ((temp_c + 100.0) * 10.0).round().clamp(0.0, 65535.0) as u64;
             let c1 = (rain_72h * 10.0).round().clamp(0.0, 65535.0) as u64;
             let c2 = (gust_kmh * 10.0).round().clamp(0.0, 65535.0) as u64;
@@ -302,7 +564,6 @@ impl ConnectorHub {
         let (net_used, digest, j) = match self.fetch_raw(&url).await {
             Ok((_r, d, v)) => (net_name, d, v),
             Err(_) => {
-                // Fallback to USGS ComCat if regional European/Canadian FDSN node has 0 coverage for basin
                 let fb = format!(
                     "{}?format=geojson&starttime={start_30d}&latitude={:.4}&longitude={:.4}&maxradiuskm={:.0}&minmagnitude=2.5&limit=100",
                     FDSN_NETWORKS[0].1, p.lat, p.lon, p.radius_km
@@ -356,9 +617,41 @@ impl ConnectorHub {
         })
     }
 
-    /// 3. Copernicus ECMWF GloFAS v4 Riverine Flood Discharge (`m³/s`)
+    /// 3. Riverine Flood & Hydrology (`Copernicus GloFAS v4` + `USGS NWIS Real-Time Streamflow`)
     async fn fetch_hydro_glofas(&self, params_json: &str) -> Result<ObservationReport> {
         let p: GeoParams = serde_json::from_str(params_json).unwrap_or_default();
+
+        // If a USGS NWIS stream gauge site is specified, fetch official real-time discharge (converted cfs -> m³/s)!
+        if !p.usgs_site.is_empty() && (p.lat == 0.0 || self.agency_slot % 2 == 0) {
+            let usgs_url = format!(
+                "https://waterservices.usgs.gov/nwis/iv/?format=json&sites={}&parameterCd=00060",
+                p.usgs_site.trim()
+            );
+            if let Ok((_raw, digest, j)) = self.fetch_raw(&usgs_url).await {
+                if let Some(arr) = j
+                    .pointer("/value/timeSeries/0/values/0/value")
+                    .and_then(Value::as_array)
+                {
+                    if let Some(last_v) = arr
+                        .last()
+                        .and_then(|x| x.get("value"))
+                        .and_then(Value::as_str)
+                        .and_then(parse_clean_f64)
+                    {
+                        let cms = last_v * 0.028_316_847; // ft³/s -> m³/s
+                        return Ok(ObservationReport {
+                            source_name: format!("USGS-NWIS-{}", p.usgs_site.trim()),
+                            value: ObservationValue::Scalar {
+                                value_x100: (cms * 100.0).round() as i64,
+                                covariates_packed: (last_v.round().clamp(0.0, 65535.0)) as u64,
+                            },
+                            raw_digest: digest,
+                        });
+                    }
+                }
+            }
+        }
+
         let (series_label, series_key) = GLOFAS_SERIES[self.agency_slot];
         let url = format!(
             "https://flood-api.open-meteo.com/v1/flood?latitude={:.4}&longitude={:.4}&daily={series_key}&past_days=3&forecast_days=14",
@@ -404,93 +697,126 @@ impl ConnectorHub {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(Value::as_f64).collect())
             .unwrap_or_default();
+        let ssts: Vec<f64> = j
+            .pointer("/hourly/sea_surface_temperature")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_f64).collect())
+            .unwrap_or_default();
         let peak_wave_m = waves.iter().copied().fold(0.0_f64, f64::max);
+        let cur_sst = ssts.first().copied().unwrap_or(26.0);
+        let cov = (((cur_sst + 50.0) * 10.0).round().clamp(0.0, 65535.0) as u64) << 48;
 
         Ok(ObservationReport {
             source_name: model_label.to_string(),
             value: ObservationValue::Scalar {
                 value_x100: (peak_wave_m * 100.0).round() as i64,
-                covariates_packed: 0,
+                covariates_packed: cov,
             },
             raw_digest: digest,
         })
     }
 
-    /// 5. Multi-Source Public FX & Digital Asset Spot Rates (5 independent zero-key public APIs!)
+    async fn fetch_single_fx_provider(
+        &self,
+        prov: usize,
+        base: &str,
+        quote: &str,
+    ) -> Result<(String, [u8; 32], f64)> {
+        match prov % 5 {
+            0 => {
+                let u = format!("https://api.frankfurter.app/latest?from={base}&to={quote}");
+                let (_r, d, j) = self.fetch_raw(&u).await?;
+                let rate = j
+                    .pointer(&format!("/rates/{quote}"))
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| anyhow!("missing frankfurter rate"))?;
+                Ok(("ECB-FRANKFURTER".to_string(), d, rate))
+            }
+            1 => {
+                let u = format!("https://open.er-api.com/v6/latest/{base}");
+                let (_r, d, j) = self.fetch_raw(&u).await?;
+                let rate = j
+                    .pointer(&format!("/rates/{quote}"))
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| anyhow!("missing open-er rate"))?;
+                Ok(("OPEN-ER-API".to_string(), d, rate))
+            }
+            2 => {
+                let bl = base.to_lowercase();
+                let ql = quote.to_lowercase();
+                let u = format!(
+                    "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/{bl}.json"
+                );
+                let (_r, d, j) = self.fetch_raw(&u).await?;
+                let rate = j
+                    .pointer(&format!("/{bl}/{ql}"))
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| anyhow!("missing currency-cdn rate"))?;
+                Ok(("CURRENCY-CDN".to_string(), d, rate))
+            }
+            3 => {
+                let u = format!("https://api.coinbase.com/v2/exchange-rates?currency={base}");
+                let (_r, d, j) = self.fetch_raw(&u).await?;
+                let rate = j
+                    .pointer(&format!("/data/rates/{quote}"))
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .ok_or_else(|| anyhow!("missing coinbase fx rate"))?;
+                Ok(("COINBASE-FX".to_string(), d, rate))
+            }
+            _ => {
+                let pair = percent_encode_component(&format!("{base}{quote}=X"));
+                let u = format!(
+                    "https://query1.finance.yahoo.com/v8/finance/chart/{pair}?interval=1d&range=2d"
+                );
+                let (_r, d, j) = self.fetch_raw(&u).await?;
+                let rate = j
+                    .pointer("/chart/result/0/meta/regularMarketPrice")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| anyhow!("missing yahoo fx rate"))?;
+                Ok(("YAHOO-FX".to_string(), d, rate))
+            }
+        }
+    }
+
+    /// 5. 5-Provider Spot Foreign Exchange (`ECB`, `Open-ER`, `Currency-CDN`, `Coinbase`, `Yahoo FX`)
     async fn fetch_fx_spot(&self, params_json: &str) -> Result<ObservationReport> {
         let p: FxParams = serde_json::from_str(params_json).unwrap_or_default();
         let base = p.base.trim().to_uppercase();
         let quote = p.quote.trim().to_uppercase();
         let scale = 10_f64.powi(p.decimals.min(6) as i32);
 
-        // Route each agency_slot (0..4) to a distinct public FX/spot provider for real BFT independence!
-        let provider_order = match self.agency_slot % 5 {
-            0 => [0, 1, 2, 3],
-            1 => [1, 2, 0, 3],
-            2 => [2, 0, 1, 3],
-            3 => [3, 0, 1, 2],
-            _ => [1, 3, 0, 2],
-        };
+        let order = [
+            self.agency_slot % 5,
+            (self.agency_slot + 1) % 5,
+            (self.agency_slot + 2) % 5,
+            (self.agency_slot + 3) % 5,
+            (self.agency_slot + 4) % 5,
+        ];
 
-        for prov in provider_order {
-            let attempt: Result<(String, [u8; 32], f64)> = match prov {
-                0 => {
-                    // Provider 0: Frankfurter (European Central Bank reference rates)
-                    let u = format!("https://api.frankfurter.app/latest?from={base}&to={quote}");
-                    match self.fetch_raw(&u).await {
-                        Ok((_r, d, j)) => j
-                            .pointer(&format!("/rates/{quote}"))
-                            .and_then(Value::as_f64)
-                            .map(|rate| ("ECB-FRANKFURTER".to_string(), d, rate))
-                            .ok_or_else(|| anyhow!("missing rate")),
-                        Err(e) => Err(e),
-                    }
-                }
-                1 => {
-                    // Provider 1: Open ExchangeRate API
-                    let u = format!("https://open.er-api.com/v6/latest/{base}");
-                    match self.fetch_raw(&u).await {
-                        Ok((_r, d, j)) => j
-                            .pointer(&format!("/rates/{quote}"))
-                            .and_then(Value::as_f64)
-                            .map(|rate| ("OPEN-ER-API".to_string(), d, rate))
-                            .ok_or_else(|| anyhow!("missing rate")),
-                        Err(e) => Err(e),
-                    }
-                }
-                2 => {
-                    // Provider 2: Fawazahmed Currency API (jsDelivr global edge)
-                    let bl = base.to_lowercase();
-                    let ql = quote.to_lowercase();
-                    let u = format!(
-                        "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/{bl}.json"
-                    );
-                    match self.fetch_raw(&u).await {
-                        Ok((_r, d, j)) => j
-                            .pointer(&format!("/{bl}/{ql}"))
-                            .and_then(Value::as_f64)
-                            .map(|rate| ("CURRENCY-CDN".to_string(), d, rate))
-                            .ok_or_else(|| anyhow!("missing rate")),
-                        Err(e) => Err(e),
-                    }
-                }
-                _ => {
-                    // Provider 3: Coinbase Public Spot Rates (supports both Fiat FX & Crypto pairs!)
-                    let u = format!("https://api.coinbase.com/v2/exchange-rates?currency={base}");
-                    match self.fetch_raw(&u).await {
-                        Ok((_r, d, j)) => j
-                            .pointer(&format!("/data/rates/{quote}"))
-                            .and_then(Value::as_str)
-                            .and_then(|s| s.parse::<f64>().ok())
-                            .map(|rate| ("COINBASE-SPOT".to_string(), d, rate))
-                            .ok_or_else(|| anyhow!("missing rate")),
-                        Err(e) => Err(e),
-                    }
-                }
-            };
-
-            if let Ok((prov_name, digest, rate)) = attempt {
+        for (idx, prov) in order.iter().copied().enumerate() {
+            if let Ok((mut prov_name, digest, mut rate)) =
+                self.fetch_single_fx_provider(prov, &base, &quote).await
+            {
                 if rate > 0.0 {
+                    // Optional local M-of-N sanity guard against single-provider FX glitch
+                    if self.crosscheck && idx == 0 {
+                        if let Ok((_p2, _d2, r2)) = self
+                            .fetch_single_fx_provider((prov + 1) % 5, &base, &quote)
+                            .await
+                        {
+                            let rel_diff = ((rate - r2) / r2.max(1e-9)).abs();
+                            if rel_diff > 0.05 {
+                                if let Ok((_p3, _d3, r3)) = self
+                                    .fetch_single_fx_provider((prov + 2) % 5, &base, &quote)
+                                    .await
+                                {
+                                    rate = median3([rate, r2, r3]);
+                                    prov_name = format!("{prov_name}+MED3");
+                                }
+                            }
+                        }
+                    }
                     return Ok(ObservationReport {
                         source_name: prov_name,
                         value: ObservationValue::Scalar {
@@ -502,16 +828,52 @@ impl ConnectorHub {
                 }
             }
         }
-        bail!("all public FX providers failed for {base}/{quote}")
+        bail!("all 5 public FX providers failed for {base}/{quote}")
     }
 
     /// 6. Public Sports Scoreboard (`DISCRETE_OUTCOME`: `1 = Home Win`, `2 = Draw`, `3 = Away Win`)
     async fn fetch_sports_event(&self, params_json: &str) -> Result<ObservationReport> {
         let p: SportsParams = serde_json::from_str(params_json).unwrap_or_default();
-        let url = format!(
-            "https://site.api.espn.com/apis/site/v2/sports/{}/scoreboard",
-            p.sport_path.trim_matches('/')
-        );
+        let trimmed = p.sport_path.trim_matches('/');
+
+        if let Some(liga) = trimmed.strip_prefix("openligadb/") {
+            let url = format!("https://api.openligadb.de/getmatchdata/{liga}");
+            let (_raw, digest, j) = self.fetch_raw(&url).await?;
+            let m = j
+                .as_array()
+                .and_then(|a| a.first())
+                .ok_or_else(|| anyhow!("empty OpenLigaDB match list"))?;
+            let res = m
+                .get("matchResults")
+                .and_then(Value::as_array)
+                .and_then(|a| a.last());
+            let score_a = res
+                .and_then(|r| r.get("pointsTeam1"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0) as i32;
+            let score_b = res
+                .and_then(|r| r.get("pointsTeam2"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0) as i32;
+            let outcome_code: u16 = if score_a > score_b {
+                1
+            } else if score_a == score_b {
+                2
+            } else {
+                3
+            };
+            return Ok(ObservationReport {
+                source_name: format!("OPENLIGADB-S{}", self.agency_slot),
+                value: ObservationValue::Discrete {
+                    outcome_code,
+                    score_a,
+                    score_b,
+                },
+                raw_digest: digest,
+            });
+        }
+
+        let url = format!("https://site.api.espn.com/apis/site/v2/sports/{trimmed}/scoreboard");
         let (_raw, digest, j) = self.fetch_raw(&url).await?;
         let events = j
             .get("events")
@@ -585,6 +947,812 @@ impl ConnectorHub {
         Ok(ObservationReport {
             source_name: format!("WEBHOOK-S{}", self.agency_slot),
             value: ObservationValue::Digest { attested_root },
+            raw_digest: digest,
+        })
+    }
+
+    async fn fetch_yahoo_chart_quote(
+        &self,
+        host_idx: usize,
+        symbol: &str,
+    ) -> Result<(String, [u8; 32], f64, f64, u64)> {
+        let host = if host_idx % 2 == 0 {
+            "query1.finance.yahoo.com"
+        } else {
+            "query2.finance.yahoo.com"
+        };
+        let enc = percent_encode_component(symbol);
+        let url = format!("https://{host}/v8/finance/chart/{enc}?interval=1d&range=5d");
+        let (_raw, digest, j) = self.fetch_raw(&url).await?;
+        let meta = j
+            .pointer("/chart/result/0/meta")
+            .ok_or_else(|| anyhow!("missing Yahoo chart meta for {symbol}"))?;
+        let price = meta
+            .get("regularMarketPrice")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| anyhow!("missing regularMarketPrice for {symbol}"))?;
+        let prev = meta
+            .get("chartPreviousClose")
+            .or_else(|| meta.get("previousClose"))
+            .and_then(Value::as_f64)
+            .unwrap_or(price);
+        let vol_m = (meta
+            .get("regularMarketVolume")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            / 1_000_000)
+            .min(65535);
+        Ok((
+            format!("YAHOO-Q{}", (host_idx % 2) + 1),
+            digest,
+            price,
+            prev,
+            vol_m,
+        ))
+    }
+
+    async fn fetch_cnbc_quote(
+        &self,
+        cnbc_sym: &str,
+    ) -> Result<(String, [u8; 32], f64, f64)> {
+        let enc = percent_encode_component(cnbc_sym);
+        let url = format!(
+            "https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol?symbols={enc}&requestMethod=itv&noform=1&partnerId=2&fund=1&exthrs=1&output=json&events=1"
+        );
+        let (_raw, digest, j) = self.fetch_raw(&url).await?;
+        let q = j
+            .pointer("/FormattedQuoteResult/FormattedQuote/0")
+            .ok_or_else(|| anyhow!("missing CNBC FormattedQuote for {cnbc_sym}"))?;
+        let last = q
+            .get("last")
+            .and_then(Value::as_str)
+            .and_then(parse_clean_f64)
+            .ok_or_else(|| anyhow!("missing CNBC last price"))?;
+        let prev = q
+            .get("previous_day_closing")
+            .and_then(Value::as_str)
+            .and_then(parse_clean_f64)
+            .unwrap_or(last);
+        Ok(("CNBC-QUOTE".to_string(), digest, last, prev))
+    }
+
+    /// 8. Equities, Global Indices & Commodities (`Yahoo Finance v8` + `CNBC Real-Time Quote`)
+    async fn fetch_equities_yahoo(&self, params_json: &str) -> Result<ObservationReport> {
+        let p: EquityParams = serde_json::from_str(params_json).unwrap_or_default();
+        let scale = 10_f64.powi(p.decimals.min(6) as i32);
+        let inferred_cnbc = if !p.cnbc_symbol.is_empty() {
+            p.cnbc_symbol.clone()
+        } else {
+            match p.symbol.as_str() {
+                "^GSPC" => ".SPX".to_string(),
+                "^DJI" => ".DJI".to_string(),
+                "^IXIC" => ".IXIC".to_string(),
+                "GC=F" => "@GC.1".to_string(),
+                "BZ=F" => "@LCO.1".to_string(),
+                "CL=F" => "@CL.1".to_string(),
+                s if !s.starts_with('^') && !s.contains('=') => s.to_string(),
+                _ => String::new(),
+            }
+        };
+
+        // Odd agency slots use CNBC as primary when available for true independent BFT source diversity!
+        let prefer_cnbc = (self.agency_slot % 2 == 1) && !inferred_cnbc.is_empty();
+
+        let (mut src_name, digest, mut price, prev, vol_m) = if prefer_cnbc {
+            match self.fetch_cnbc_quote(&inferred_cnbc).await {
+                Ok((sn, d, px, pv)) => (sn, d, px, pv, 0u64),
+                Err(_) => self.fetch_yahoo_chart_quote(self.agency_slot, &p.symbol).await?,
+            }
+        } else {
+            match self.fetch_yahoo_chart_quote(self.agency_slot, &p.symbol).await {
+                Ok(res) => res,
+                Err(e) => {
+                    if !inferred_cnbc.is_empty() {
+                        let (sn, d, px, pv) = self.fetch_cnbc_quote(&inferred_cnbc).await?;
+                        (sn, d, px, pv, 0u64)
+                    } else {
+                        return Err(e);
+                    }
+                }
+            }
+        };
+
+        // Cross-check Yahoo <-> CNBC if both available
+        if self.crosscheck && !inferred_cnbc.is_empty() {
+            let alt = if prefer_cnbc {
+                self.fetch_yahoo_chart_quote(0, &p.symbol)
+                    .await
+                    .ok()
+                    .map(|x| x.2)
+            } else {
+                self.fetch_cnbc_quote(&inferred_cnbc)
+                    .await
+                    .ok()
+                    .map(|x| x.2)
+            };
+            if let Some(alt_px) = alt {
+                let rel = ((price - alt_px) / alt_px.max(1e-9)).abs();
+                if rel > 0.05 {
+                    price = 0.5 * (price + alt_px);
+                    src_name = format!("{src_name}+XCHK");
+                }
+            }
+        }
+
+        let chg_bps_signed = if prev > 0.0 {
+            (((price - prev) / prev) * 10_000.0).round().clamp(-30_000.0, 30_000.0) as i32
+        } else {
+            0
+        };
+        let c0 = ((chg_bps_signed + 32_768).clamp(0, 65535)) as u64;
+        let cov = (c0 << 48) | ((vol_m & 0xFFFF) << 16) | ((p.decimals as u64) & 0xFFFF);
+
+        Ok(ObservationReport {
+            source_name: src_name,
+            value: ObservationValue::Scalar {
+                value_x100: (price * scale).round() as i64,
+                covariates_packed: cov,
+            },
+            raw_digest: digest,
+        })
+    }
+
+    /// 9. Live Flight Arrivals/Departures, Airport Terminal Traffic & FAA/ICAO Flight Status
+    ///    (`adsb.lol` + `opendata.adsb.fi` + `OpenSky Network` + `AviationWeather METAR` + `FAA NAS Status`)
+    async fn fetch_aviation_flights(&self, params_json: &str) -> Result<ObservationReport> {
+        let p: AviationParams = serde_json::from_str(params_json).unwrap_or_default();
+        let nm = p.radius_nm.clamp(10.0, 120.0);
+
+        let provider_order = match self.agency_slot % 3 {
+            0 => [0usize, 1, 2],
+            1 => [1usize, 0, 2],
+            _ => [2usize, 0, 1],
+        };
+
+        let mut adsb_res: Option<(String, [u8; 32], u64, u64, u64)> = None;
+        for prov in provider_order {
+            let attempt: Result<(String, [u8; 32], u64, u64, u64)> = match prov {
+                0 | 1 => {
+                    let (label, url, arr_key) = if prov == 0 {
+                        (
+                            "ADSB-LOL",
+                            format!("https://api.adsb.lol/v2/point/{:.4}/{:.4}/{:.0}", p.lat, p.lon, nm),
+                            "ac",
+                        )
+                    } else {
+                        (
+                            "ADSB-FI",
+                            format!(
+                                "https://opendata.adsb.fi/api/v2/lat/{:.4}/lon/{:.4}/dist/{:.0}",
+                                p.lat, p.lon, nm
+                            ),
+                            "aircraft",
+                        )
+                    };
+                    match self.fetch_raw(&url).await {
+                        Ok((_r, d, j)) => {
+                            let list = j
+                                .get(arr_key)
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_default();
+                            let mut arriving = 0u64;
+                            let mut departing = 0u64;
+                            for ac in &list {
+                                let alt = ac.get("alt_baro").and_then(Value::as_f64).unwrap_or(99_999.0);
+                                let vrate = ac
+                                    .get("baro_rate")
+                                    .or_else(|| ac.get("geom_rate"))
+                                    .and_then(Value::as_f64)
+                                    .unwrap_or(0.0);
+                                if alt <= 15_000.0 {
+                                    if vrate < -150.0 {
+                                        arriving += 1;
+                                    } else if vrate > 150.0 {
+                                        departing += 1;
+                                    }
+                                }
+                            }
+                            Ok((label.to_string(), d, arriving, departing, list.len() as u64))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                _ => {
+                    let dlat = nm / 60.0;
+                    let dlon = nm / (60.0 * p.lat.to_radians().cos().abs().max(0.2));
+                    let url = format!(
+                        "https://opensky-network.org/api/states/all?lamin={:.4}&lomin={:.4}&lamax={:.4}&lomax={:.4}",
+                        p.lat - dlat,
+                        p.lon - dlon,
+                        p.lat + dlat,
+                        p.lon + dlon
+                    );
+                    match self.fetch_raw(&url).await {
+                        Ok((_r, d, j)) => {
+                            let states = j
+                                .get("states")
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_default();
+                            let mut arriving = 0u64;
+                            let mut departing = 0u64;
+                            for s in &states {
+                                if let Some(sv) = s.as_array() {
+                                    let on_ground = sv.get(8).and_then(Value::as_bool).unwrap_or(false);
+                                    let alt_m = sv.get(7).and_then(Value::as_f64).unwrap_or(99_999.0);
+                                    let vr_ms = sv.get(11).and_then(Value::as_f64).unwrap_or(0.0);
+                                    if !on_ground && alt_m <= 4_600.0 {
+                                        if vr_ms < -0.75 {
+                                            arriving += 1;
+                                        } else if vr_ms > 0.75 {
+                                            departing += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            Ok((
+                                "OPENSKY-ADSB".to_string(),
+                                d,
+                                arriving,
+                                departing,
+                                states.len() as u64,
+                            ))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+            if let Ok(ok_v) = attempt {
+                adsb_res = Some(ok_v);
+                break;
+            }
+        }
+
+        let (src_name, digest, arriving, departing, total_ac) =
+            adsb_res.ok_or_else(|| anyhow!("all 3 ADS-B flight networks failed for {}", p.icao))?;
+
+        // Enrich with official ICAO Airport METAR flight category (VFR=1, MVFR=2, IFR=3, LIFR=4)
+        let mut flt_cat_code: u64 = 1;
+        if !p.icao.is_empty() {
+            let metar_url = format!(
+                "https://aviationweather.gov/api/data/metar?ids={}&format=json",
+                percent_encode_component(p.icao.trim())
+            );
+            if let Ok((_mr, _md, mj)) = self.fetch_raw(&metar_url).await {
+                if let Some(cat) = mj.pointer("/0/fltCat").and_then(Value::as_str) {
+                    flt_cat_code = match cat {
+                        "VFR" => 1,
+                        "MVFR" => 2,
+                        "IFR" => 3,
+                        "LIFR" => 4,
+                        _ => 1,
+                    };
+                }
+            }
+        }
+
+        // Enrich US airports with official FAA NAS Airport Status Delay/Ground-Stop flag
+        let mut faa_delay_flag: u64 = 0;
+        if !p.faa_code.is_empty() {
+            if let Ok((xml, _xd)) = self
+                .fetch_raw_text("https://nasstatus.faa.gov/api/airport-status-information")
+                .await
+            {
+                let needle = format!("<Name>{}</Name>", p.faa_code.trim().to_uppercase());
+                if xml.contains(&needle) {
+                    faa_delay_flag = 1;
+                }
+            }
+        }
+
+        let primary_count = match p.metric.as_str() {
+            "arrivals" => arriving,
+            "departures" => departing,
+            "terminal_total" => total_ac,
+            _ => arriving + departing, // active terminal arrival + departure movements
+        };
+
+        let cov = ((arriving.min(65535)) << 48)
+            | ((departing.min(65535)) << 32)
+            | ((total_ac.min(65535)) << 16)
+            | ((faa_delay_flag << 8) | (flt_cat_code & 0xFF));
+
+        Ok(ObservationReport {
+            source_name: format!("{src_name}/{}", p.icao.trim().to_uppercase()),
+            value: ObservationValue::Scalar {
+                value_x100: (primary_count * 100) as i64,
+                covariates_packed: cov,
+            },
+            raw_digest: digest,
+        })
+    }
+
+    async fn fetch_single_crypto_exchange(
+        &self,
+        ex_idx: usize,
+        base: &str,
+        quote: &str,
+        cg_id: &str,
+    ) -> Result<(String, [u8; 32], f64)> {
+        match ex_idx % 5 {
+            0 => {
+                let q = if quote == "USD" { "USDT" } else { quote };
+                let u = format!("https://api.binance.com/api/v3/ticker/24hr?symbol={base}{q}");
+                let (_r, d, j) = self.fetch_raw(&u).await?;
+                let px = j
+                    .get("lastPrice")
+                    .or_else(|| j.get("weightedAvgPrice"))
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .ok_or_else(|| anyhow!("missing binance price"))?;
+                Ok(("BINANCE".to_string(), d, px))
+            }
+            1 => {
+                let u = format!("https://api.exchange.coinbase.com/products/{base}-{quote}/stats");
+                let (_r, d, j) = self.fetch_raw(&u).await?;
+                let px = j
+                    .get("last")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .ok_or_else(|| anyhow!("missing coinbase exchange price"))?;
+                Ok(("COINBASE-EX".to_string(), d, px))
+            }
+            2 => {
+                let kbase = if base == "BTC" { "XBT" } else { base };
+                let u = format!("https://api.kraken.com/0/public/Ticker?pair={kbase}{quote}");
+                let (_r, d, j) = self.fetch_raw(&u).await?;
+                let res_obj = j
+                    .get("result")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| anyhow!("missing kraken result"))?;
+                let (_k, first_pair) = res_obj
+                    .iter()
+                    .next()
+                    .ok_or_else(|| anyhow!("empty kraken result"))?;
+                let px = first_pair
+                    .pointer("/c/0")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .ok_or_else(|| anyhow!("missing kraken close"))?;
+                Ok(("KRAKEN".to_string(), d, px))
+            }
+            3 => {
+                let ql = quote.to_lowercase();
+                let u = format!(
+                    "https://api.coingecko.com/api/v3/simple/price?ids={cg_id}&vs_currencies={ql}"
+                );
+                let (_r, d, j) = self.fetch_raw(&u).await?;
+                let px = j
+                    .pointer(&format!("/{cg_id}/{ql}"))
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| anyhow!("missing coingecko price"))?;
+                Ok(("COINGECKO".to_string(), d, px))
+            }
+            _ => {
+                let q = if quote == "USD" { "USDT" } else { quote };
+                let u = format!("https://www.okx.com/api/v5/market/ticker?instId={base}-{q}");
+                match self.fetch_raw(&u).await {
+                    Ok((_r, d, j)) => {
+                        let px = j
+                            .pointer("/data/0/last")
+                            .and_then(Value::as_str)
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .ok_or_else(|| anyhow!("missing okx price"))?;
+                        Ok(("OKX".to_string(), d, px))
+                    }
+                    Err(_) => {
+                        let pair = format!("{}{}", base.to_lowercase(), quote.to_lowercase());
+                        let bu = format!("https://www.bitstamp.net/api/v2/ticker/{pair}/");
+                        let (_r, d, j) = self.fetch_raw(&bu).await?;
+                        let px = j
+                            .get("last")
+                            .and_then(Value::as_str)
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .ok_or_else(|| anyhow!("missing bitstamp price"))?;
+                        Ok(("BITSTAMP".to_string(), d, px))
+                    }
+                }
+            }
+        }
+    }
+
+    /// 10. 5-Exchange Digital Asset & Crypto Spot Prices (`Binance`, `Coinbase`, `Kraken`, `CoinGecko`, `OKX`)
+    async fn fetch_crypto_market(&self, params_json: &str) -> Result<ObservationReport> {
+        let p: CryptoParams = serde_json::from_str(params_json).unwrap_or_default();
+        let base = p.base.trim().to_uppercase();
+        let quote = p.quote.trim().to_uppercase();
+        let cg_id = if !p.coingecko_id.is_empty() {
+            p.coingecko_id.clone()
+        } else {
+            match base.as_str() {
+                "BTC" => "bitcoin".to_string(),
+                "ETH" => "ethereum".to_string(),
+                "SOL" => "solana".to_string(),
+                "AVAX" => "avalanche-2".to_string(),
+                _ => base.to_lowercase(),
+            }
+        };
+        let scale = 10_f64.powi(p.decimals.min(6) as i32);
+
+        for offset in 0..5usize {
+            let ex = (self.agency_slot + offset) % 5;
+            if let Ok((mut ex_name, digest, mut px)) = self
+                .fetch_single_crypto_exchange(ex, &base, &quote, &cg_id)
+                .await
+            {
+                if px > 0.0 {
+                    // Local M-of-N flash-wick protection across exchanges
+                    if self.crosscheck && offset == 0 {
+                        if let Ok((_e2, _d2, px2)) = self
+                            .fetch_single_crypto_exchange((ex + 1) % 5, &base, &quote, &cg_id)
+                            .await
+                        {
+                            if ((px - px2) / px2.max(1e-9)).abs() > 0.05 {
+                                if let Ok((_e3, _d3, px3)) = self
+                                    .fetch_single_crypto_exchange((ex + 2) % 5, &base, &quote, &cg_id)
+                                    .await
+                                {
+                                    px = median3([px, px2, px3]);
+                                    ex_name = format!("{ex_name}+MED3");
+                                }
+                            }
+                        }
+                    }
+                    return Ok(ObservationReport {
+                        source_name: ex_name,
+                        value: ObservationValue::Scalar {
+                            value_x100: (px * scale).round() as i64,
+                            covariates_packed: (p.decimals as u64) & 0xFFFF,
+                        },
+                        raw_digest: digest,
+                    });
+                }
+            }
+        }
+        bail!("all 5 crypto exchanges failed for {base}/{quote}")
+    }
+
+    /// 11. Sovereign Treasury Yields, Central Bank & Inflation Macro
+    ///     (`US Treasury FiscalData`, `Yahoo ^TNX/^IRX`, `CNBC`, `World Bank Open Data`)
+    async fn fetch_macro_rates(&self, params_json: &str) -> Result<ObservationReport> {
+        let p: MacroParams = serde_json::from_str(params_json).unwrap_or_default();
+        match p.kind.as_str() {
+            "worldbank_cpi" => {
+                let iso = p.country.trim().to_uppercase();
+                let url = format!(
+                    "https://api.worldbank.org/v2/country/{iso}/indicator/FP.CPI.TOTL.ZG?format=json&per_page=8"
+                );
+                let (_raw, digest, j) = self.fetch_raw(&url).await?;
+                let arr = j
+                    .get(1)
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| anyhow!("missing World Bank CPI array"))?;
+                let (year_u16, cpi_pct) = arr
+                    .iter()
+                    .find_map(|row| {
+                        let v = row.get("value").and_then(Value::as_f64)?;
+                        let yr = row
+                            .get("date")
+                            .and_then(Value::as_str)
+                            .and_then(|s| s.parse::<u16>().ok())
+                            .unwrap_or(2025);
+                        Some((yr, v))
+                    })
+                    .ok_or_else(|| anyhow!("no non-null World Bank CPI observation"))?;
+                Ok(ObservationReport {
+                    source_name: format!("WORLDBANK-CPI-{iso}"),
+                    value: ObservationValue::Scalar {
+                        value_x100: (cpi_pct * 100.0).round() as i64, // e.g., 2.95% -> 295 bps
+                        covariates_packed: (year_u16 as u64) << 48,
+                    },
+                    raw_digest: digest,
+                })
+            }
+            "us_10y" => {
+                let sym = if p.symbol.is_empty() { "^TNX" } else { &p.symbol };
+                let (src, digest, yld_pct, _prev, _vol) =
+                    self.fetch_yahoo_chart_quote(self.agency_slot, sym).await?;
+                Ok(ObservationReport {
+                    source_name: format!("{src}-TNX"),
+                    value: ObservationValue::Scalar {
+                        value_x100: (yld_pct * 100.0).round() as i64, // e.g., 4.25% -> 425 bps
+                        covariates_packed: 10,
+                    },
+                    raw_digest: digest,
+                })
+            }
+            _ => {
+                // Default: Official US Treasury FiscalData API ("Treasury Bills" average interest rate)
+                let url = "https://api.fiscaldata.treasury.gov/services/api/fiscal_service/v2/accounting/od/avg_interest_rates?sort=-record_date&page[size]=15";
+                if let Ok((_raw, digest, j)) = self.fetch_raw(url).await {
+                    if let Some(arr) = j.get("data").and_then(Value::as_array) {
+                        if let Some(rate_pct) = arr.iter().find_map(|r| {
+                            let desc = r.get("security_desc").and_then(Value::as_str)?;
+                            if desc == "Treasury Bills" {
+                                r.get("avg_interest_rate_amt")
+                                    .and_then(Value::as_str)
+                                    .and_then(parse_clean_f64)
+                            } else {
+                                None
+                            }
+                        }) {
+                            return Ok(ObservationReport {
+                                source_name: "US-TREASURY-FISCAL".to_string(),
+                                value: ObservationValue::Scalar {
+                                    value_x100: (rate_pct * 100.0).round() as i64,
+                                    covariates_packed: 1,
+                                },
+                                raw_digest: digest,
+                            });
+                        }
+                    }
+                }
+                // Failover to Yahoo 13-week US T-Bill (^IRX)
+                let (src, digest, yld_pct, _prev, _vol) =
+                    self.fetch_yahoo_chart_quote(self.agency_slot, "^IRX").await?;
+                Ok(ObservationReport {
+                    source_name: format!("{src}-IRX"),
+                    value: ObservationValue::Scalar {
+                        value_x100: (yld_pct * 100.0).round() as i64,
+                        covariates_packed: 1,
+                    },
+                    raw_digest: digest,
+                })
+            }
+        }
+    }
+
+    /// 12. Air Quality, Wildfire Haze PM2.5, US-AQI & UV (`Copernicus CAMS` + `Singapore NEA PM2.5`)
+    async fn fetch_air_environmental(&self, params_json: &str) -> Result<ObservationReport> {
+        let p: AirParams = serde_json::from_str(params_json).unwrap_or_default();
+
+        if p.region.eq_ignore_ascii_case("SG") && self.agency_slot % 2 == 1 {
+            let nea_url = "https://api-open.data.gov.sg/v2/real-time/api/pm25";
+            if let Ok((_raw, digest, j)) = self.fetch_raw(nea_url).await {
+                if let Some(obj) = j
+                    .pointer("/data/items/0/readings/pm25_one_hourly")
+                    .and_then(Value::as_object)
+                {
+                    let vals: Vec<f64> = obj.values().filter_map(Value::as_f64).collect();
+                    if !vals.is_empty() {
+                        let max_pm25 = vals.iter().copied().fold(0.0_f64, f64::max);
+                        let cov = ((max_pm25 * 10.0).round().clamp(0.0, 65535.0) as u64) << 48;
+                        return Ok(ObservationReport {
+                            source_name: "SG-NEA-PM25".to_string(),
+                            value: ObservationValue::Scalar {
+                                value_x100: (max_pm25 * 100.0).round() as i64,
+                                covariates_packed: cov,
+                            },
+                            raw_digest: digest,
+                        });
+                    }
+                }
+            }
+        }
+
+        let url = format!(
+            "https://air-quality-api.open-meteo.com/v1/air-quality?latitude={:.4}&longitude={:.4}&current=pm2_5,pm10,us_aqi,uv_index",
+            p.lat, p.lon
+        );
+        let (_raw, digest, j) = self.fetch_raw(&url).await?;
+        let cur = j.get("current").cloned().unwrap_or(Value::Null);
+        let pm25 = cur.get("pm2_5").and_then(Value::as_f64).unwrap_or(8.0);
+        let pm10 = cur.get("pm10").and_then(Value::as_f64).unwrap_or(14.0);
+        let us_aqi = cur.get("us_aqi").and_then(Value::as_f64).unwrap_or(35.0);
+        let uv = cur.get("uv_index").and_then(Value::as_f64).unwrap_or(1.0);
+
+        let primary = match p.metric.as_str() {
+            "us_aqi" => us_aqi,
+            "uv_index" => uv,
+            _ => pm25,
+        };
+        let cov = (((pm25 * 10.0).round().clamp(0.0, 65535.0) as u64) << 48)
+            | (((pm10 * 10.0).round().clamp(0.0, 65535.0) as u64) << 32)
+            | ((us_aqi.round().clamp(0.0, 65535.0) as u64) << 16)
+            | ((uv * 10.0).round().clamp(0.0, 65535.0) as u64);
+
+        Ok(ObservationReport {
+            source_name: format!("CAMS-AQ-S{}", self.agency_slot),
+            value: ObservationValue::Scalar {
+                value_x100: (primary * 100.0).round() as i64,
+                covariates_packed: cov,
+            },
+            raw_digest: digest,
+        })
+    }
+
+    /// 13. Power Grid Carbon Intensity (`UK National Grid ESO gCO2/kWh`) & 5-Model Solar Irradiance (`W/m²`)
+    async fn fetch_energy_grid_carbon(&self, params_json: &str) -> Result<ObservationReport> {
+        let p: EnergyParams = serde_json::from_str(params_json).unwrap_or_default();
+        if p.kind == "solar_ghi" {
+            let (agency_name, model_code) = WMO_MODELS[self.agency_slot];
+            let url = format!(
+                "https://api.open-meteo.com/v1/forecast?latitude={:.4}&longitude={:.4}&current=shortwave_radiation,direct_normal_irradiance&hourly=shortwave_radiation&forecast_days=2&models={model_code}",
+                p.lat, p.lon
+            );
+            let (_raw, digest, j) = self.fetch_raw(&url).await?;
+            let ghi = j
+                .pointer("/current/shortwave_radiation")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let dni = j
+                .pointer("/current/direct_normal_irradiance")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let peak_24h = j
+                .pointer("/hourly/shortwave_radiation")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .take(24)
+                        .filter_map(Value::as_f64)
+                        .fold(0.0_f64, f64::max)
+                })
+                .unwrap_or(ghi);
+            let val = if ghi > 1.0 { ghi } else { peak_24h };
+            let cov = ((peak_24h.round().clamp(0.0, 65535.0) as u64) << 48)
+                | ((dni.round().clamp(0.0, 65535.0) as u64) << 32);
+            return Ok(ObservationReport {
+                source_name: format!("{agency_name}-SOLAR"),
+                value: ObservationValue::Scalar {
+                    value_x100: (val * 100.0).round() as i64,
+                    covariates_packed: cov,
+                },
+                raw_digest: digest,
+            });
+        }
+
+        let url = "https://api.carbonintensity.org.uk/intensity";
+        let (_raw, digest, j) = self.fetch_raw(url).await?;
+        let intensity = j
+            .pointer("/data/0/intensity")
+            .ok_or_else(|| anyhow!("missing UK National Grid intensity"))?;
+        let gco2 = intensity
+            .get("actual")
+            .and_then(Value::as_f64)
+            .or_else(|| intensity.get("forecast").and_then(Value::as_f64))
+            .ok_or_else(|| anyhow!("missing actual/forecast gCO2/kWh"))?;
+        let fc = intensity
+            .get("forecast")
+            .and_then(Value::as_u64)
+            .unwrap_or(gco2 as u64);
+
+        Ok(ObservationReport {
+            source_name: "UK-NATGRID-ESO".to_string(),
+            value: ObservationValue::Scalar {
+                value_x100: (gco2 * 100.0).round() as i64,
+                covariates_packed: (fc & 0xFFFF) << 48,
+            },
+            raw_digest: digest,
+        })
+    }
+
+    /// 14. Space Weather & RF/GNSS Propagation (`NOAA SWPC` + `GFZ Potsdam` Planetary Kp & Solar Wind)
+    async fn fetch_space_weather_rf(&self, params_json: &str) -> Result<ObservationReport> {
+        let p: SpaceWeatherParams = serde_json::from_str(params_json).unwrap_or_default();
+        if p.metric == "solar_wind_kms" {
+            let url = "https://services.swpc.noaa.gov/json/rtsw/rtsw_wind_1m.json";
+            let (_raw, digest, j) = self.fetch_raw(url).await?;
+            let arr = j
+                .as_array()
+                .ok_or_else(|| anyhow!("expected SWPC rtsw_wind_1m array"))?;
+            let (speed_kms, density) = arr
+                .iter()
+                .rev()
+                .find_map(|r| {
+                    let sp = r.get("proton_speed").and_then(Value::as_f64)?;
+                    let dn = r.get("proton_density").and_then(Value::as_f64).unwrap_or(5.0);
+                    Some((sp, dn))
+                })
+                .ok_or_else(|| anyhow!("no valid L1 solar wind reading"))?;
+            return Ok(ObservationReport {
+                source_name: "NOAA-SWPC-L1WIND".to_string(),
+                value: ObservationValue::Scalar {
+                    value_x100: (speed_kms * 100.0).round() as i64,
+                    covariates_packed: (((density * 10.0).round().clamp(0.0, 65535.0)) as u64)
+                        << 48,
+                },
+                raw_digest: digest,
+            });
+        }
+
+        // Rotate between US NOAA SWPC and German GFZ Potsdam for true multi-agency geomagnetic BFT!
+        if self.agency_slot % 2 == 1 {
+            let start = (Utc::now() - ChronoDuration::days(2))
+                .format("%Y-%m-%dT00:00:00Z")
+                .to_string();
+            let end = (Utc::now() + ChronoDuration::days(1))
+                .format("%Y-%m-%dT23:59:59Z")
+                .to_string();
+            let gfz_url = format!(
+                "https://kp.gfz-potsdam.de/app/json/?start={}&end={}&index=Kp",
+                percent_encode_component(&start),
+                percent_encode_component(&end)
+            );
+            if let Ok((_raw, digest, j)) = self.fetch_raw(&gfz_url).await {
+                if let Some(kp) = j
+                    .get("Kp")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.iter().rev().find_map(Value::as_f64))
+                {
+                    return Ok(ObservationReport {
+                        source_name: "GFZ-POTSDAM-KP".to_string(),
+                        value: ObservationValue::Scalar {
+                            value_x100: (kp * 100.0).round() as i64,
+                            covariates_packed: 0,
+                        },
+                        raw_digest: digest,
+                    });
+                }
+            }
+        }
+
+        let swpc_url = "https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json";
+        let (_raw, digest, j) = self.fetch_raw(swpc_url).await?;
+        let arr = j
+            .as_array()
+            .ok_or_else(|| anyhow!("expected NOAA Kp array"))?;
+        let kp = arr
+            .iter()
+            .rev()
+            .find_map(|r| {
+                r.get("Kp")
+                    .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(parse_clean_f64)))
+            })
+            .ok_or_else(|| anyhow!("missing Kp value"))?;
+
+        Ok(ObservationReport {
+            source_name: "NOAA-SWPC-KP".to_string(),
+            value: ObservationValue::Scalar {
+                value_x100: (kp * 100.0).round() as i64,
+                covariates_packed: 0,
+            },
+            raw_digest: digest,
+        })
+    }
+
+    /// 15. Urban Mobility Fleet & Maritime Port Telemetry (`SG LTA Live Taxis` + `NOAA CO-OPS Port Tide`)
+    async fn fetch_shipping_transit(&self, params_json: &str) -> Result<ObservationReport> {
+        let p: TransitMaritimeParams = serde_json::from_str(params_json).unwrap_or_default();
+        if p.kind == "noaa_port_tide" {
+            let st = if p.station.is_empty() {
+                "8518750"
+            } else {
+                p.station.trim()
+            };
+            let url = format!(
+                "https://api.tidesandcurrents.noaa.gov/api/prod/datagetter?date=latest&station={st}&product=water_level&datum=MLLW&units=metric&time_zone=gmt&format=json"
+            );
+            let (_raw, digest, j) = self.fetch_raw(&url).await?;
+            let level_m = j
+                .pointer("/data/0/v")
+                .and_then(Value::as_str)
+                .and_then(parse_clean_f64)
+                .ok_or_else(|| anyhow!("missing NOAA CO-OPS water_level for {st}"))?;
+            return Ok(ObservationReport {
+                source_name: format!("NOAA-COOPS-{st}"),
+                value: ObservationValue::Scalar {
+                    value_x100: (level_m * 100.0).round() as i64, // meters * 100 (= cm)
+                    covariates_packed: 0,
+                },
+                raw_digest: digest,
+            });
+        }
+
+        let url = "https://api.data.gov.sg/v1/transport/taxi-availability";
+        let (_raw, digest, j) = self.fetch_raw(url).await?;
+        let taxi_count = j
+            .pointer("/features/0/properties/taxi_count")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| anyhow!("missing SG LTA taxi_count"))?;
+
+        Ok(ObservationReport {
+            source_name: "SG-LTA-TAXIS".to_string(),
+            value: ObservationValue::Scalar {
+                value_x100: (taxi_count * 100) as i64,
+                covariates_packed: taxi_count.min(65535) << 48,
+            },
             raw_digest: digest,
         })
     }

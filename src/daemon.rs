@@ -44,6 +44,7 @@ pub struct DaemonConfig {
     pub http_cache_ttl: Duration,
     pub crosscheck: bool,
     pub auto_seed_catalog: bool,
+    pub max_feeds_per_tick: usize,
     pub status_port: Option<u16>,
 }
 
@@ -62,6 +63,7 @@ impl Default for DaemonConfig {
             http_cache_ttl: Duration::from_secs(90),
             crosscheck: true,
             auto_seed_catalog: false,
+            max_feeds_per_tick: 0,
             status_port: None,
         }
     }
@@ -444,7 +446,11 @@ impl SuperOracleDaemon {
             .fetch_all_active_feeds(oracle_registry, my_identity)
             .await?;
 
-        let due_feeds: Vec<AssignedFeed> = feeds.iter().filter(|f| f.due_now).cloned().collect();
+        let mut due_feeds: Vec<AssignedFeed> = feeds.iter().filter(|f| f.due_now).cloned().collect();
+        due_feeds.sort_by_key(|f| f.last_reported_block);
+        if self.cfg.max_feeds_per_tick > 0 && due_feeds.len() > self.cfg.max_feeds_per_tick {
+            due_feeds.truncate(self.cfg.max_feeds_per_tick);
+        }
         let mut submitted_now = 0usize;
 
         // Fetch external HTTP APIs concurrently in chunks of 4 and pipeline consecutive nonces per block

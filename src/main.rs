@@ -212,6 +212,12 @@ async fn main() -> Result<()> {
                     cfg.poll_interval = Duration::from_secs(v.parse::<u64>()?.max(2));
                 }
             }
+            "--max-feeds-per-tick" => {
+                idx += 1;
+                if let Some(v) = args.get(idx) {
+                    cfg.max_feeds_per_tick = v.parse::<usize>()?;
+                }
+            }
             "--status-port" => {
                 idx += 1;
                 if let Some(v) = args.get(idx) {

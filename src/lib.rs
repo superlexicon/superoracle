@@ -1,0 +1,58 @@
+//! `superoracle` — Stateless, Zero-DB Multi-Domain BFT Oracle Daemon for SuperLexicon.
+
+pub mod chain;
+pub mod connectors;
+pub mod daemon;
+pub mod types;
+
+#[cfg(test)]
+mod tests {
+    use super::chain::*;
+    use super::types::*;
+    use ethereum_types::H160;
+
+    #[test]
+    fn test_signer_and_abi_roundtrip() {
+        let signer = OracleSigner::from_seed_tag("SUPERORACLE_TEST_SLOT_0", DEFAULT_CHAIN_ID)
+            .expect("valid signer");
+        assert_ne!(signer.eoa_address(), H160::zero());
+
+        let raw_tx = signer
+            .sign_ordered_tx(
+                0,
+                Some(compute_hps_address(signer.eoa_address(), 0)),
+                &[1, 2, 3, 4],
+                5_000_000,
+                &[],
+            )
+            .expect("sign tx");
+        assert!(raw_tx.starts_with("0x"));
+
+        let rules = pack_feed_rules(FeedSchema::ScalarI64Stream, ConnectorKind::FxSpot, 3);
+        assert_eq!((rules >> 16) & 0xFF, 1);
+        assert_eq!((rules >> 8) & 0xFF, 5);
+        assert_eq!(rules & 0xFF, 3);
+
+        let cd = encode_call(
+            "registerReporter(uint64,uint64,string)",
+            &[
+                AbiArg::U64(CAP_ALL_PUBLIC),
+                AbiArg::U64(2),
+                AbiArg::Str("DWD-ICON-Node"),
+            ],
+        );
+        assert_eq!(&cd[0..4], &selector("registerReporter(uint64,uint64,string)"));
+    }
+
+    #[test]
+    fn test_ws_to_http_rpc_url_normalization() {
+        assert_eq!(
+            normalize_rpc_url("wss://node1.superlexicon.com/rpc"),
+            "https://node1.superlexicon.com/rpc"
+        );
+        assert_eq!(
+            normalize_rpc_url("ws://192.168.50.91:8545"),
+            "http://192.168.50.91:8545"
+        );
+    }
+}

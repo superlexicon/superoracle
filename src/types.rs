@@ -1,0 +1,147 @@
+//! Core wire types, capability bitmasks, and decoded `OracleRegistry` / `SuperOracle` structures.
+
+use ethereum_types::{H160, H256};
+use serde::{Deserialize, Serialize};
+
+pub const HFS_TYPE_ORACLE_REGISTRY: &str = "ORACLE_REGISTRY";
+pub const HFS_TYPE_SUPER_ORACLE: &str = "SUPER_ORACLE";
+
+pub const CAP_WEATHER_WMO: u64 = 1 << 0;
+pub const CAP_SEISMIC_FDSN: u64 = 1 << 1;
+pub const CAP_HYDRO_GLOFAS: u64 = 1 << 2;
+pub const CAP_MARINE_SURGE: u64 = 1 << 3;
+pub const CAP_FX_SPOT: u64 = 1 << 4;
+pub const CAP_SPORTS_EVENTS: u64 = 1 << 5;
+pub const CAP_WEBHOOK_DIGEST: u64 = 1 << 6;
+pub const CAP_ALL_PUBLIC: u64 = 0x7F;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum FeedSchema {
+    ScalarI64Stream = 1,
+    DiscreteOutcome = 2,
+    Bytes32Digest = 3,
+}
+
+impl FeedSchema {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::ScalarI64Stream),
+            2 => Some(Self::DiscreteOutcome),
+            3 => Some(Self::Bytes32Digest),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum ConnectorKind {
+    WeatherWmo = 1,
+    SeismicFdsn = 2,
+    HydroGlofas = 3,
+    MarineSurge = 4,
+    FxSpot = 5,
+    SportsEvents = 6,
+    WebhookDigest = 7,
+}
+
+impl ConnectorKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::WeatherWmo),
+            2 => Some(Self::SeismicFdsn),
+            3 => Some(Self::HydroGlofas),
+            4 => Some(Self::MarineSurge),
+            5 => Some(Self::FxSpot),
+            6 => Some(Self::SportsEvents),
+            7 => Some(Self::WebhookDigest),
+            _ => None,
+        }
+    }
+
+    pub fn capability_bit(self) -> u64 {
+        1u64 << ((self as u8 - 1) as u32)
+    }
+
+    pub fn code_str(self) -> &'static str {
+        match self {
+            Self::WeatherWmo => "WEATHER_WMO",
+            Self::SeismicFdsn => "SEISMIC_FDSN",
+            Self::HydroGlofas => "HYDRO_GLOFAS",
+            Self::MarineSurge => "MARINE_SURGE",
+            Self::FxSpot => "FX_SPOT",
+            Self::SportsEvents => "SPORTS_EVENTS",
+            Self::WebhookDigest => "WEBHOOK_DIGEST",
+        }
+    }
+}
+
+pub fn pack_feed_rules(schema: FeedSchema, connector: ConnectorKind, quorum_m: u8) -> u64 {
+    ((schema as u64) << 16) | ((connector as u64) << 8) | (quorum_m as u64 & 0xFF)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssignedFeed {
+    pub feed_id: H256,
+    pub status: u8,
+    pub schema: FeedSchema,
+    pub connector: ConnectorKind,
+    pub quorum_m: u8,
+    pub has_final: bool,
+    pub due_now: bool,
+    pub target_oracle: H160,
+    pub creator: H160,
+    pub cadence_blocks: u64,
+    pub expiry_block: u64,
+    pub max_deviation_x100: u64,
+    pub last_reported_block: u64,
+    pub min_bond: u64,
+    pub label: String,
+    pub params_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OnChainFeedState {
+    pub exists: bool,
+    pub status: u8,
+    pub schema_kind: u8,
+    pub connector_kind: u8,
+    pub quorum_m: u8,
+    pub slot_count: u8,
+    pub active_count: u8,
+    pub seq: u64,
+    pub expiry_block: u64,
+    pub finalized_block: u64,
+    pub median_scalar_x100: i64,
+    pub spread_x100: u64,
+    pub bft_covariates: u64,
+    pub consensus_outcome: u16,
+    pub consensus_score_a: i32,
+    pub consensus_score_b: i32,
+    pub consensus_digest: H256,
+    pub history_total: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum ObservationValue {
+    Scalar {
+        value_x100: i64,
+        covariates_packed: u64,
+    },
+    Discrete {
+        outcome_code: u16,
+        score_a: i32,
+        score_b: i32,
+    },
+    Digest {
+        attested_root: [u8; 32],
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ObservationReport {
+    pub source_name: String,
+    pub value: ObservationValue,
+    pub raw_digest: [u8; 32],
+}

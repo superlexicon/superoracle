@@ -1,0 +1,175 @@
+{
+  "listen_addr": "127.0.0.1:9088",
+  "state_file_path": "/var/lib/banking-oracle/state.snap.json",
+  "l1_rpc_url": "http://127.0.0.1:8545",
+  "domain_salt": "replace-with-32byte-production-domain-salt",
+  "admin_bearer_token": "replace-with-high-entropy-admin-token",
+  "poll_interval_secs": 30,
+  "outbox_flush_interval_secs": 5,
+  "airwallex_bank": {
+    "adapter_id": "airwallex_bank",
+    "auth": {
+      "base_url": "https://api.airwallex.com",
+      "client_id": "AIRWALLEX_CLIENT_ID",
+      "api_key": "AIRWALLEX_API_KEY",
+      "default_on_behalf_of": null,
+      "webhook_secret": "AIRWALLEX_WEBHOOK_SECRET",
+      "max_webhook_skew_secs": 300
+    }
+  },
+  "airwallex": {
+    "acquirer_id": "airwallex",
+    "default_account_id": "acct_superlexicon_sg",
+    "auth": {
+      "base_url": "https://api.airwallex.com",
+      "client_id": "AIRWALLEX_CLIENT_ID",
+      "api_key": "AIRWALLEX_API_KEY",
+      "default_on_behalf_of": null,
+      "webhook_secret": "AIRWALLEX_WEBHOOK_SECRET",
+      "max_webhook_skew_secs": 300
+    }
+  },
+  "ocbc_corporate": {
+    "adapter_id": "ocbc_corporate",
+    "base_url": "https://api.ocbc.com",
+    "client_id": "CONNECT2OCBC_CONSUMER_KEY",
+    "redirect_uri": "https://oracle.superlexicon.io/v1/oauth/ocbc/callback",
+    "default_access_token": null,
+    "paynow_partner_id": "OCBC_PAYNOW_PARTNER_ID",
+    "webhook_secret": "OCBC_CREDIT_AND_STATUS_WEBHOOK_SECRET",
+    "max_webhook_skew_secs": 300,
+    "max_calls_per_minute": 10
+  },
+  "iso20022_banks": [
+    {
+      "adapter_id": "iso20022_dbs",
+      "bank_name": "DBS Bank (RAPID ISO 20022)",
+      "base_url": "https://enterprise-api.dbs.com",
+      "bearer_or_api_key": "DBS_RAPID_BEARER_TOKEN",
+      "webhook_secret": "DBS_CAMT054_PAIN002_SECRET",
+      "max_webhook_skew_secs": 300
+    }
+  ],
+  "ocbc_merchant_card": {
+    "acquirer_id": "ocbc_merchant_card",
+    "base_url": "https://api.ocbc.com",
+    "txn_signature_secret": "OCBC_MERCHANT_TXN_SIGNATURE_SECRET",
+    "enforce_response_signature": true,
+    "max_webhook_skew_secs": 300,
+    "default_mdr_bps": 200
+  },
+  "stripe": {
+    "acquirer_id": "stripe",
+    "base_url": "https://api.stripe.com",
+    "secret_api_key": "sk_live_replace_me",
+    "webhook_secret": "whsec_replace_me",
+    "default_account_id": "acct_superlexicon_sg",
+    "max_webhook_skew_secs": 300
+  },
+  "bootstrap_entities": [
+    {
+      "entity_id": "ent_superlexicon_sg",
+      "legal_name": "SuperLexicon Pte. Ltd.",
+      "registration_number": "202600101A",
+      "functional_currency": "SGD",
+      "active": true,
+      "chain_binding": {
+        "oracle_private_key_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+        "chain_id": 1337,
+        "wire_format": "super_lexicon_l1",
+        "treasury_identity_hex": "0x1000000000000000000000000000000000000010",
+        "operating_bank_ledgers": {
+          "SGD": "0xa1000000000000000000000000000000000000a1",
+          "USD": "0xa2000000000000000000000000000000000000a2"
+        },
+        "ifrs_accounting_ledger_hex": "0xb1000000000000000000000000000000000000b1",
+        "reward_voucher_hfs_hex": "0xd5000000000000000000000000000000000000d5",
+        "fx_to_usd_ppm": {
+          "SGD": 745000
+        }
+      }
+    }
+  ],
+  "bootstrap_bank_accounts": [
+    {
+      "account_id": "acct_slx_awx_usd",
+      "owner_entity_id": "ent_superlexicon_sg",
+      "bank_adapter_id": "airwallex_bank",
+      "bank_bic": "AIRWSGSG",
+      "external_account_number": "ga_usd_superlexicon_001",
+      "currency": "USD",
+      "display_name": "SuperLexicon Airwallex USD Global Account",
+      "poll_enabled": true,
+      "poll_interval_secs": 60
+    },
+    {
+      "account_id": "acct_slx_awx_sgd",
+      "owner_entity_id": "ent_superlexicon_sg",
+      "bank_adapter_id": "airwallex_bank",
+      "bank_bic": "AIRWSGSG",
+      "external_account_number": "ga_sgd_superlexicon_001",
+      "currency": "SGD",
+      "display_name": "SuperLexicon Airwallex SGD FAST/PayNow Global Account",
+      "poll_enabled": true,
+      "poll_interval_secs": 60
+    },
+    {
+      "account_id": "acct_slx_ocbc_sgd",
+      "owner_entity_id": "ent_superlexicon_sg",
+      "bank_adapter_id": "ocbc_corporate",
+      "bank_bic": "OCBCSGSG",
+      "external_account_number": "501-889900-001",
+      "currency": "SGD",
+      "display_name": "SuperLexicon OCBC SGD Operating CASA",
+      "poll_enabled": true,
+      "poll_interval_secs": 60
+    },
+    {
+      "account_id": "acct_slx_ocbc_usd",
+      "owner_entity_id": "ent_superlexicon_sg",
+      "bank_adapter_id": "ocbc_corporate",
+      "bank_bic": "OCBCSGSG",
+      "external_account_number": "501-889900-840",
+      "currency": "USD",
+      "display_name": "SuperLexicon OCBC USD Treasury MCA",
+      "poll_enabled": true,
+      "poll_interval_secs": 60
+    }
+  ],
+  "bootstrap_merchant_profiles": [
+    {
+      "merchant_profile_id": "mch_slx_airwallex_usd",
+      "owner_entity_id": "ent_superlexicon_sg",
+      "acquirer_adapter_id": "airwallex",
+      "external_merchant_id": "acct_superlexicon_sg",
+      "settlement_bank_account_id": "acct_slx_awx_usd",
+      "settlement_currency": "USD",
+      "accepted_currencies": ["USD", "EUR", "GBP", "SGD"],
+      "poll_enabled": true,
+      "poll_interval_secs": 120
+    },
+    {
+      "merchant_profile_id": "mch_slx_ocbc_card",
+      "owner_entity_id": "ent_superlexicon_sg",
+      "acquirer_adapter_id": "ocbc_merchant_card",
+      "external_merchant_id": "OCBCMID8899001",
+      "settlement_bank_account_id": "acct_slx_ocbc_sgd",
+      "settlement_currency": "SGD",
+      "accepted_currencies": ["SGD", "USD"],
+      "poll_enabled": true,
+      "poll_interval_secs": 120
+    },
+    {
+      "merchant_profile_id": "mch_slx_stripe",
+      "owner_entity_id": "ent_superlexicon_sg",
+      "acquirer_adapter_id": "stripe",
+      "external_merchant_id": "acct_superlexicon_sg",
+      "settlement_bank_account_id": "acct_slx_ocbc_sgd",
+      "settlement_currency": "SGD",
+      "accepted_currencies": ["SGD", "USD", "EUR"],
+      "poll_enabled": true,
+      "poll_interval_secs": 120
+    }
+  ],
+  "bootstrap_counterparties": []
+}

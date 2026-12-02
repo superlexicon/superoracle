@@ -414,21 +414,44 @@ impl SuperOracleDaemon {
         Ok(())
     }
 
-    pub async fn run_forever(&mut self) -> Result<()> {
-        if let Some(port) = self.cfg.status_port {
+    pub async fn run_forever_with_extra_router(
+        &mut self,
+        extra_router: Option<Router>,
+        listen_override: Option<SocketAddr>,
+    ) -> Result<()> {
+        let bind_addr = listen_override.or_else(|| {
+            self.cfg
+                .status_port
+                .map(|port| SocketAddr::from(([0, 0, 0, 0], port)))
+        });
+
+        if let Some(addr) = bind_addr {
             let snap_ref = self.snapshot.clone();
+            let snap_ref2 = self.snapshot.clone();
+            let bft_routes = Router::new()
+                .route("/healthz", get(|| async { Json(json!({ "ok": true })) }))
+                .route(
+                    "/status",
+                    get(move || {
+                        let s = snap_ref.lock().unwrap().clone();
+                        async move { Json(s) }
+                    }),
+                )
+                .route(
+                    "/v1/bft/status",
+                    get(move || {
+                        let s = snap_ref2.lock().unwrap().clone();
+                        async move { Json(s) }
+                    }),
+                );
+
+            let app = match extra_router {
+                Some(r) => r.merge(bft_routes),
+                None => bft_routes,
+            };
+
             tokio::spawn(async move {
-                let app = Router::new()
-                    .route("/healthz", get(|| async { Json(json!({ "ok": true })) }))
-                    .route(
-                        "/status",
-                        get(move || {
-                            let s = snap_ref.lock().unwrap().clone();
-                            async move { Json(s) }
-                        }),
-                    );
-                let addr = SocketAddr::from(([0, 0, 0, 0], port));
-                info!("SuperOracle HTTP status endpoint listening on http://{addr}/status");
+                info!("SuperOracle unified HTTP gateway listening on http://{addr}");
                 let _ = axum::Server::bind(&addr)
                     .serve(app.into_make_service())
                     .await;
@@ -441,5 +464,9 @@ impl SuperOracleDaemon {
             }
             tokio::time::sleep(self.cfg.poll_interval).await;
         }
+    }
+
+    pub async fn run_forever(&mut self) -> Result<()> {
+        self.run_forever_with_extra_router(None, None).await
     }
 }

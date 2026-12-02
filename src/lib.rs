@@ -1,5 +1,16 @@
-//! `superoracle` — Stateless, Zero-DB Multi-Domain BFT Oracle Daemon for SuperLexicon.
+//! `superoracle` — Universal External-Systems Gateway & Stateless Multi-Domain BFT Oracle Daemon
+//! for SuperLexicon Halt-Free Subroutines (HFS).
+//!
+//! Combines:
+//! 1. **Stateless Multi-Domain BFT Feeds** (`chain`, `connectors`, `daemon`, `types`) backed by
+//!    on-chain `OracleRegistry` & `SuperOracle` (`0` local DB: WMO Weather, FDSN Seismic,
+//!    Copernicus GloFAS Flood, Marine Surge, Multi-Source FX, Sports, and Webhook Digests).
+//! 2. **Enterprise Banking, Payment Acquiring & HFS Outbox Gateway** (`banking`) connecting
+//!    **Airwallex**, **CONNECT2OCBC** (7 APIs), **ISO 20022**, and **Stripe** with two-stage
+//!    acquirer-to-bank sweep reconciliation into internal HFSes (`AssetLedger`, `AccountingLedger`,
+//!    `RewardVoucher`, `SuperOracle`, and arbitrary HFS targets).
 
+pub mod banking;
 pub mod chain;
 pub mod connectors;
 pub mod daemon;

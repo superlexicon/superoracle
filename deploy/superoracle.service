@@ -1,0 +1,21 @@
+[Unit]
+Description=SuperLexicon Universal SuperOracle (BFT Feeds + Banking & Payment Acquiring Gateway)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=superoracle
+Group=superoracle
+WorkingDirectory=/var/lib/superoracle
+ExecStart=/usr/local/bin/superoracle run --banking-config /etc/superoracle/config.json --listen 0.0.0.0:9088
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/superoracle
+
+[Install]
+WantedBy=multi-user.target

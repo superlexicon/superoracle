@@ -1,9 +1,9 @@
 [package]
 name = "superoracle"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "Stateless, Zero-DB Multi-Domain BFT SuperOracle Daemon for SuperLexicon Non-Validator & Edge Nodes"
+description = "Universal External-Systems Gateway & Stateless Multi-Domain BFT SuperOracle for SuperLexicon HFS (WMO Weather, FDSN Seismic, GloFAS Flood, FX, Sports, Webhooks, ISO 20022 / CONNECT2OCBC / Airwallex / Stripe Banking & Acquiring)"
 repository = "https://github.com/superlexicon/superoracle"
 
 [[bin]]
@@ -18,15 +18,26 @@ path = "src/lib.rs"
 anyhow = "1.0"
 async-trait = "0.1"
 axum = "0.6"
+base64 = "0.21"
 chrono = { version = "0.4", features = ["serde"] }
 ethereum-types = "0.14"
 hex = "0.4"
+hmac = "0.12"
+indexmap = { version = "2.0", features = ["serde"] }
 reqwest = { version = "0.11", default-features = false, features = ["json", "rustls-tls"] }
 rlp = "0.5"
 secp256k1 = { version = "0.28", features = ["recovery", "rand-std"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
 sha3 = "0.10"
+thiserror = "1.0"
 tokio = { version = "1.0", features = ["full"] }
+tower = { version = "0.4", features = ["util"] }
+tower-http = { version = "0.5", features = ["cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.0", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tempfile = "3.8"

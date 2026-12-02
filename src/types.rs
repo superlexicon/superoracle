@@ -13,6 +13,7 @@ pub const CAP_MARINE_SURGE: u64 = 1 << 3;
 pub const CAP_FX_SPOT: u64 = 1 << 4;
 pub const CAP_SPORTS_EVENTS: u64 = 1 << 5;
 pub const CAP_WEBHOOK_DIGEST: u64 = 1 << 6;
+pub const CAP_BANKING_ACQUIRING: u64 = 1 << 7;
 pub const CAP_ALL_PUBLIC: u64 = 0x7F;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

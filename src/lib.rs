@@ -18,6 +18,7 @@ pub mod catalog;
 pub mod chain;
 pub mod connectors;
 pub mod daemon;
+pub mod downstream;
 pub mod types;
 
 #[cfg(test)]
@@ -107,5 +108,36 @@ mod tests {
             normalize_rpc_url("ws://192.168.50.91:8545"),
             "http://192.168.50.91:8545"
         );
+    }
+
+    #[test]
+    fn test_sharded_downstream_oracle_signers_and_epa_aqi() {
+        let wx0 = OracleSigner::from_sharded_seed_4(
+            "SLX_WEATHER_ORACLE_REP_V1",
+            0,
+            0,
+            DEFAULT_CHAIN_ID,
+        )
+        .expect("wx0");
+        let ev0 = OracleSigner::from_sharded_seed_4(
+            "SLX_EVENT_ORACLE_REP_V1",
+            0,
+            0,
+            DEFAULT_CHAIN_ID,
+        )
+        .expect("ev0");
+        assert_eq!(
+            format!("0x{}", hex::encode(wx0.eoa_address().as_bytes())),
+            "0xe6c0272e5d41d66244eca69920dfc0f7f34411b8"
+        );
+        assert_eq!(
+            format!("0x{}", hex::encode(ev0.eoa_address().as_bytes())),
+            "0xae2ed8217bdfcbd79bf9b0a434c9f43cf65b01e4"
+        );
+
+        let aqi_clean = super::connectors::pm25_to_us_epa_aqi(4.5);
+        assert!((24.0..=26.0).contains(&aqi_clean));
+        let aqi_mod = super::connectors::pm25_to_us_epa_aqi(22.2);
+        assert!((70.0..=80.0).contains(&aqi_mod));
     }
 }

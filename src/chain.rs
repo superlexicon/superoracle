@@ -1,6 +1,8 @@
 //! Self-contained Lexicon 10-field EIP-155 signer, ABI codec, JSON-RPC client, and `OracleRegistry`
 //! / `SuperOracle` wire decoders (`0` private repo dependencies).
 
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -10,6 +12,7 @@ use rlp::RlpStream;
 use secp256k1::{Message, Secp256k1, SecretKey};
 use serde_json::{json, Value};
 use sha3::{Digest, Keccak256};
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::types::{
     AssignedFeed, ConnectorKind, FeedSchema, OnChainFeedState, HFS_TYPE_ORACLE_REGISTRY,
@@ -89,6 +92,36 @@ impl OracleSigner {
     pub fn from_seed_tag(tag: &str, chain_id: u64) -> Result<Self> {
         let raw = keccak256(tag.as_bytes());
         Self::from_hex(&hex::encode(raw), chain_id)
+    }
+
+    /// Derives the deterministic validator-sharded EOA key (`keccak256("{prefix}:{slot}:{salt}")`
+    /// where `tail_u64(eoa) % 4 == target_rank`) used by `WeatherOracle` & `EventOracle` panels.
+    pub fn from_sharded_seed_4(
+        prefix: &str,
+        slot: usize,
+        target_rank: usize,
+        chain_id: u64,
+    ) -> Result<Self> {
+        let secp = Secp256k1::new();
+        for salt in 0..10_000usize {
+            let seed_str = format!("{prefix}:{slot}:{salt}");
+            let raw = keccak256(seed_str.as_bytes());
+            if let Ok(secret_key) = SecretKey::from_slice(&raw) {
+                let pubkey = secret_key.public_key(&secp).serialize_uncompressed();
+                let d = keccak256(&pubkey[1..]);
+                let address = H160::from_slice(&d[12..]);
+                let b = address.as_bytes();
+                let tail = u64::from_be_bytes([b[12], b[13], b[14], b[15], b[16], b[17], b[18], b[19]]);
+                if (tail as usize) % 4 == (target_rank % 4) {
+                    return Ok(Self {
+                        secret_key,
+                        address,
+                        chain_id,
+                    });
+                }
+            }
+        }
+        Self::from_seed_tag(&format!("{prefix}:{slot}:fallback"), chain_id)
     }
 
     pub fn eoa_address(&self) -> H160 {
@@ -459,6 +492,10 @@ pub fn decode_latest_active_hfs_instance(hex_str: &str) -> Option<H160> {
 pub struct OracleRpcClient {
     http: Client,
     rpc_url: String,
+    /// Local in-memory per-EOA nonce tracker: bootstrapped once from chain on cold start,
+    /// incremented atomically in RAM per tx/batch (`0` RPC round-trips), and self-healed
+    /// from chain only if a send or receipt error occurs.
+    nonces: Arc<AsyncMutex<HashMap<H160, u64>>>,
 }
 
 impl OracleRpcClient {
@@ -470,6 +507,7 @@ impl OracleRpcClient {
         Self {
             http,
             rpc_url: normalize_rpc_url(rpc_url),
+            nonces: Arc::new(AsyncMutex::new(HashMap::new())),
         }
     }
 
@@ -505,14 +543,50 @@ impl OracleRpcClient {
         Ok(decode_u64_word(v.as_str().unwrap_or("0x0")))
     }
 
-    pub async fn get_nonce(&self, eoa: H160) -> Result<u64> {
+    /// Queries the authoritative next nonce from the node (`pending`, falling back to `latest`).
+    pub async fn fetch_chain_nonce(&self, eoa: H160) -> Result<u64> {
+        let addr_hex = format!("0x{}", hex::encode(eoa.as_bytes()));
+        if let Ok(vp) = self
+            .rpc("eth_getTransactionCount", json!([&addr_hex, "pending"]))
+            .await
+        {
+            if let Some(s) = vp.as_str() {
+                let np = decode_u64_word(s);
+                if np > 0 {
+                    return Ok(np);
+                }
+            }
+        }
         let v = self
-            .rpc(
-                "eth_getTransactionCount",
-                json!([format!("0x{}", hex::encode(eoa.as_bytes())), "latest"]),
-            )
+            .rpc("eth_getTransactionCount", json!([addr_hex, "latest"]))
             .await?;
         Ok(decode_u64_word(v.as_str().unwrap_or("0x0")))
+    }
+
+    /// Allocates `count` consecutive nonces for `eoa` locally in memory (bootstrapping from chain
+    /// only on the first call after process startup).
+    pub async fn alloc_nonces(&self, eoa: H160, count: usize) -> Result<u64> {
+        let mut guard = self.nonces.lock().await;
+        if let Some(next) = guard.get_mut(&eoa) {
+            let base = *next;
+            *next = next.saturating_add(count as u64);
+            return Ok(base);
+        }
+        let chain_nonce = self.fetch_chain_nonce(eoa).await?;
+        guard.insert(eoa, chain_nonce.saturating_add(count as u64));
+        Ok(chain_nonce)
+    }
+
+    /// Resynchronizes the local in-memory nonce cursor for `eoa` from the node after a send/receipt error.
+    pub async fn resync_nonce(&self, eoa: H160) -> Result<u64> {
+        let mut guard = self.nonces.lock().await;
+        let chain_nonce = self.fetch_chain_nonce(eoa).await?;
+        guard.insert(eoa, chain_nonce);
+        Ok(chain_nonce)
+    }
+
+    pub async fn get_nonce(&self, eoa: H160) -> Result<u64> {
+        self.alloc_nonces(eoa, 1).await
     }
 
     pub async fn eth_call(&self, to: H160, calldata: &[u8]) -> Result<String> {
@@ -559,6 +633,45 @@ impl OracleRpcClient {
         Ok(tx_hash)
     }
 
+    pub async fn execute_via_identity_fast(
+        &self,
+        signer: &OracleSigner,
+        identity_addr: H160,
+        target_hfs: H160,
+        inner_calldata: &[u8],
+        extra_targets: &[H160],
+        receipt_timeout: Duration,
+    ) -> Result<String> {
+        let eoa = signer.eoa_address();
+        let outer = encode_identity_execute(target_hfs, inner_calldata);
+        let mut all_targets = vec![identity_addr, target_hfs];
+        all_targets.extend_from_slice(extra_targets);
+
+        let mut last_err = None;
+        for attempt in 0..2usize {
+            if attempt > 0 {
+                let _ = self.resync_nonce(eoa).await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            let nonce = self.alloc_nonces(eoa, 1).await?;
+            let raw = signer.sign_ordered_tx(
+                nonce,
+                Some(identity_addr),
+                &outer,
+                7_500_000,
+                &all_targets,
+            )?;
+            match self.send_and_wait(&raw, receipt_timeout).await {
+                Ok(txh) => return Ok(txh),
+                Err(e) => {
+                    let _ = self.resync_nonce(eoa).await;
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("execute_via_identity_fast failed")))
+    }
+
     pub async fn execute_via_identity(
         &self,
         signer: &OracleSigner,
@@ -567,22 +680,19 @@ impl OracleRpcClient {
         inner_calldata: &[u8],
         extra_targets: &[H160],
     ) -> Result<String> {
-        let nonce = self.get_nonce(signer.eoa_address()).await?;
-        let outer = encode_identity_execute(target_hfs, inner_calldata);
-        let mut all_targets = vec![identity_addr, target_hfs];
-        all_targets.extend_from_slice(extra_targets);
-        let raw = signer.sign_ordered_tx(
-            nonce,
-            Some(identity_addr),
-            &outer,
-            7_500_000,
-            &all_targets,
-        )?;
-        self.send_and_wait(&raw, Duration::from_secs(35)).await
+        self.execute_via_identity_fast(
+            signer,
+            identity_addr,
+            target_hfs,
+            inner_calldata,
+            extra_targets,
+            Duration::from_secs(25),
+        )
+        .await
     }
 
     /// Broadcasts a consecutive-nonce batch of `Identity.execute` transactions in a single block
-    /// window (`0` NonceGap) and awaits all receipts.
+    /// window (`0` NonceGap) using local in-memory nonces and awaits all receipts.
     pub async fn execute_batch_via_identity(
         &self,
         signer: &OracleSigner,
@@ -592,7 +702,8 @@ impl OracleRpcClient {
         if calls.is_empty() {
             return Ok(Vec::new());
         }
-        let base_nonce = self.get_nonce(signer.eoa_address()).await?;
+        let eoa = signer.eoa_address();
+        let base_nonce = self.alloc_nonces(eoa, calls.len()).await?;
         let mut tx_hashes = Vec::with_capacity(calls.len());
         for (i, (target_hfs, inner_cd, extra_targets)) in calls.iter().enumerate() {
             let outer = encode_identity_execute(*target_hfs, inner_cd);
@@ -605,15 +716,25 @@ impl OracleRpcClient {
                 1_800_000,
                 &all_targets,
             )?;
-            let v = self.rpc("eth_sendRawTransaction", json!([raw])).await?;
-            let tx_hash = v
-                .as_str()
-                .ok_or_else(|| anyhow!("missing tx hash"))?
-                .to_string();
-            tx_hashes.push(tx_hash);
+            match self.rpc("eth_sendRawTransaction", json!([raw])).await {
+                Ok(v) => {
+                    let tx_hash = v
+                        .as_str()
+                        .ok_or_else(|| anyhow!("missing tx hash"))?
+                        .to_string();
+                    tx_hashes.push(tx_hash);
+                }
+                Err(e) => {
+                    let _ = self.resync_nonce(eoa).await;
+                    return Err(e);
+                }
+            }
         }
         for txh in &tx_hashes {
-            self.wait_for_receipt(txh, Duration::from_secs(45)).await?;
+            if let Err(e) = self.wait_for_receipt(txh, Duration::from_secs(30)).await {
+                let _ = self.resync_nonce(eoa).await;
+                return Err(e);
+            }
         }
         Ok(tx_hashes)
     }
@@ -624,6 +745,20 @@ impl OracleRpcClient {
         let n = raw.len().min(32);
         b[..n].copy_from_slice(&raw[..n]);
         b
+    }
+
+    pub async fn discover_hfs_by_type(
+        &self,
+        hfs_registry: H160,
+        type_name: &str,
+    ) -> Result<Option<H160>> {
+        let type_id = Self::encode_hfs_type_id(type_name);
+        let cd = encode_call(
+            "getInstancesByType(bytes32,uint64,uint64)",
+            &[AbiArg::Bytes32(type_id), AbiArg::U64(0), AbiArg::U64(32)],
+        );
+        let hx = self.eth_call(hfs_registry, &cd).await?;
+        Ok(decode_latest_active_hfs_instance(&hx))
     }
 
     pub async fn discover_oracle_contracts(

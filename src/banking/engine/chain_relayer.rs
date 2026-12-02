@@ -4,6 +4,7 @@
 //! entity's configured `secp256k1` oracle key (`$0.00` gas on SuperLexicon L1) and broadcasting
 //! via `eth_sendRawTransaction` with automatic retry persistence if an RPC node is temporarily unreachable.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,6 +23,9 @@ pub struct ChainOutboxRelayer {
     transport: Arc<dyn HttpTransport>,
     rpc_url: String,
     submit_lock: Mutex<()>,
+    /// Local in-memory per-EOA nonce map so consecutive outbox tasks in the same flush cycle
+    /// allocate monotonic nonces (`N, N+1, ...`) without colliding on `"latest"` RPC lag.
+    local_nonces: Mutex<HashMap<Address, u64>>,
 }
 
 impl ChainOutboxRelayer {
@@ -35,7 +39,51 @@ impl ChainOutboxRelayer {
             transport,
             rpc_url,
             submit_lock: Mutex::new(()),
+            local_nonces: Mutex::new(HashMap::new()),
         }
+    }
+
+    async fn fetch_chain_nonce(&self, sender: Address) -> Result<u64> {
+        let sender_hex = format!("0x{}", hex::encode(sender.as_bytes()));
+        if let Ok(vp) = self
+            .json_rpc("eth_getTransactionCount", json!([&sender_hex, "pending"]))
+            .await
+        {
+            if let Some(s) = vp.as_str() {
+                let clean = s.trim_start_matches("0x");
+                if let Ok(np) = u64::from_str_radix(if clean.is_empty() { "0" } else { clean }, 16)
+                {
+                    if np > 0 {
+                        return Ok(np);
+                    }
+                }
+            }
+        }
+        let nonce_res = self
+            .json_rpc("eth_getTransactionCount", json!([sender_hex, "latest"]))
+            .await?;
+        let nonce_str = nonce_res
+            .as_str()
+            .unwrap_or("0x0")
+            .trim_start_matches("0x");
+        Ok(u64::from_str_radix(if nonce_str.is_empty() { "0" } else { nonce_str }, 16).unwrap_or(0))
+    }
+
+    async fn alloc_local_nonce(&self, sender: Address) -> Result<u64> {
+        let mut guard = self.local_nonces.lock().await;
+        if let Some(next) = guard.get_mut(&sender) {
+            let n = *next;
+            *next = next.saturating_add(1);
+            return Ok(n);
+        }
+        let chain_n = self.fetch_chain_nonce(sender).await?;
+        guard.insert(sender, chain_n.saturating_add(1));
+        Ok(chain_n)
+    }
+
+    async fn reset_local_nonce(&self, sender: Address) {
+        let mut guard = self.local_nonces.lock().await;
+        guard.remove(&sender);
     }
 
     async fn json_rpc(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
@@ -197,16 +245,7 @@ impl ChainOutboxRelayer {
             binding.chain_id,
             binding.wire_format,
         )?;
-        let sender_hex = format!("0x{}", hex::encode(signer.sender_address().as_bytes()));
-        let nonce_res = self
-            .json_rpc("eth_getTransactionCount", json!([sender_hex, "latest"]))
-            .await?;
-        let nonce_str = nonce_res
-            .as_str()
-            .unwrap_or("0x0")
-            .trim_start_matches("0x");
-        let nonce = u64::from_str_radix(if nonce_str.is_empty() { "0" } else { nonce_str }, 16)
-            .unwrap_or(0);
+        let sender_addr = signer.sender_address();
 
         let (target_hfs, inner_calldata, mut extra_targets) =
             Self::build_target_and_calldata(&task.action)?;
@@ -224,22 +263,42 @@ impl ChainOutboxRelayer {
             (target_hfs, inner_calldata)
         };
 
-        let raw_tx = signer.sign_contract_call(
-            nonce,
-            to,
-            &calldata,
-            U256::zero(), // $0.00 gas on SuperLexicon L1
-            U256::from(5_000_000u64),
-            &extra_targets,
-        )?;
+        let mut last_err = None;
+        let mut tx_hash_opt = None;
+        for attempt in 0..2usize {
+            if attempt > 0 {
+                self.reset_local_nonce(sender_addr).await;
+            }
+            let nonce = self.alloc_local_nonce(sender_addr).await?;
+            let raw_tx = signer.sign_contract_call(
+                nonce,
+                to,
+                &calldata,
+                U256::zero(), // $0.00 gas on SuperLexicon L1
+                U256::from(5_000_000u64),
+                &extra_targets,
+            )?;
 
-        let tx_hash_val = self
-            .json_rpc("eth_sendRawTransaction", json!([raw_tx]))
-            .await?;
-        let tx_hash = tx_hash_val
-            .as_str()
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| tx_hash_val.to_string());
+            match self.json_rpc("eth_sendRawTransaction", json!([raw_tx])).await {
+                Ok(tx_hash_val) => {
+                    tx_hash_opt = Some(
+                        tx_hash_val
+                            .as_str()
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| tx_hash_val.to_string()),
+                    );
+                    break;
+                }
+                Err(e) => {
+                    self.reset_local_nonce(sender_addr).await;
+                    last_err = Some(e);
+                }
+            }
+        }
+        let tx_hash = match tx_hash_opt {
+            Some(h) => h,
+            None => return Err(last_err.unwrap_or_else(|| anyhow!("eth_sendRawTransaction failed"))),
+        };
 
         self.store.write(|s| {
             if let Some(t) = s.outbox.get_mut(&task.task_id) {

@@ -1,13 +1,14 @@
 //! Stateless `SuperOracleDaemon` — recovers 100% of feed assignments & cursors from `OracleRegistry`
 //! on-chain (`Zero Local DB`) and streams 15-domain BFT reports to `SuperOracle`.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use axum::{routing::get, Json, Router};
-use ethereum_types::H160;
+use ethereum_types::{H160, H256};
 use serde::Serialize;
 use serde_json::json;
 use tracing::{info, warn};
@@ -19,6 +20,10 @@ use crate::chain::{
     AbiArg, OracleRpcClient, OracleSigner, SUBNET1_HFS_REGISTRY_HEX,
 };
 use crate::connectors::ConnectorHub;
+use crate::downstream::{
+    sync_downstream_oracle_hfses, DownstreamSyncStats, HFS_TYPE_EVENT_ORACLE,
+    HFS_TYPE_WEATHER_ORACLE,
+};
 use crate::types::{
     pack_feed_rules, AssignedFeed, FeedSchema, ObservationValue, CAP_ALL_PUBLIC,
 };
@@ -60,7 +65,7 @@ impl Default for DaemonConfig {
             capabilities_mask: CAP_ALL_PUBLIC,
             endpoint_label: "SuperOracle-Public-Node".to_string(),
             poll_interval: Duration::from_secs(6),
-            http_cache_ttl: Duration::from_secs(90),
+            http_cache_ttl: Duration::from_secs(180),
             crosscheck: true,
             auto_seed_catalog: false,
             max_feeds_per_tick: 0,
@@ -75,6 +80,8 @@ pub struct DaemonRuntimeSnapshot {
     pub last_chain_block: u64,
     pub oracle_registry: String,
     pub super_oracle: String,
+    pub weather_oracle: String,
+    pub event_oracle: String,
     pub reporter_identity: String,
     pub agency_slot: usize,
     pub active_quorum_slots: Vec<usize>,
@@ -82,6 +89,8 @@ pub struct DaemonRuntimeSnapshot {
     pub staked_bond_units: u64,
     pub active_feeds_count: usize,
     pub total_submissions_session: u64,
+    pub downstream_weather_submissions: u64,
+    pub downstream_event_submissions: u64,
 }
 
 pub struct SuperOracleDaemon {
@@ -91,6 +100,7 @@ pub struct SuperOracleDaemon {
     pub hub: ConnectorHub,
     pub extra_workers: Vec<(usize, OracleSigner, Option<H160>, ConnectorHub)>,
     pub snapshot: Arc<Mutex<DaemonRuntimeSnapshot>>,
+    backoff: Arc<Mutex<HashMap<H256, (u32, Instant)>>>,
     seeded_catalog: bool,
 }
 
@@ -112,6 +122,7 @@ impl SuperOracleDaemon {
             hub,
             extra_workers: Vec::new(),
             snapshot,
+            backoff: Arc::new(Mutex::new(HashMap::new())),
             seeded_catalog: false,
         }
     }
@@ -438,7 +449,7 @@ impl SuperOracleDaemon {
         signer: &OracleSigner,
         my_identity: H160,
         hub: &ConnectorHub,
-    ) -> Result<(u64, u64, usize, usize)> {
+    ) -> Result<(u64, u64, usize, usize, DownstreamSyncStats)> {
         let staked = self
             .ensure_worker_ready(oracle_registry, super_oracle, id_reg, signer, my_identity, slot)
             .await?;
@@ -446,17 +457,48 @@ impl SuperOracleDaemon {
             .fetch_all_active_feeds(oracle_registry, my_identity)
             .await?;
 
-        let mut due_feeds: Vec<AssignedFeed> = feeds.iter().filter(|f| f.due_now).cloned().collect();
+        let now = Instant::now();
+        let mut due_feeds: Vec<AssignedFeed> = feeds
+            .iter()
+            .filter(|f| {
+                let continuous_due = f.expiry_block == 0
+                    && f.cadence_blocks > 0
+                    && (f.last_reported_block == 0
+                        || cur_blk >= f.last_reported_block.saturating_add(f.cadence_blocks));
+                if !(f.due_now || continuous_due) {
+                    return false;
+                }
+                if let Ok(bg) = self.backoff.lock() {
+                    if let Some((_fails, until)) = bg.get(&f.feed_id) {
+                        if *until > now {
+                            return false;
+                        }
+                    }
+                }
+                true
+            })
+            .cloned()
+            .collect();
         due_feeds.sort_by_key(|f| f.last_reported_block);
-        if self.cfg.max_feeds_per_tick > 0 && due_feeds.len() > self.cfg.max_feeds_per_tick {
-            due_feeds.truncate(self.cfg.max_feeds_per_tick);
-        }
+
+        let target_cap = if self.cfg.max_feeds_per_tick > 0 {
+            self.cfg.max_feeds_per_tick
+        } else {
+            due_feeds.len().max(1)
+        };
         let mut submitted_now = 0usize;
 
-        // Fetch external HTTP APIs concurrently in chunks of 4 and pipeline consecutive nonces per block
+        // Fetch external HTTP APIs concurrently in chunks of 4 WITHOUT pre-truncating `due_feeds`,
+        // eliminating Head-of-Line blocking if any single upstream API rate-limits or times out!
         for chunk in due_feeds.chunks(4) {
-            let mut join_handles = Vec::with_capacity(chunk.len());
-            for f in chunk {
+            if submitted_now >= target_cap {
+                break;
+            }
+            let remaining_budget = target_cap - submitted_now;
+            let slice = &chunk[..chunk.len().min(remaining_budget.max(1))];
+
+            let mut join_handles = Vec::with_capacity(slice.len());
+            for f in slice {
                 let h = hub.clone();
                 let fc = f.clone();
                 join_handles.push(tokio::spawn(async move {
@@ -470,15 +512,28 @@ impl SuperOracleDaemon {
                 if let Ok((f, res)) = jh.await {
                     match res {
                         Ok(obs) => {
+                            if let Ok(mut bg) = self.backoff.lock() {
+                                bg.remove(&f.feed_id);
+                            }
                             let cd = Self::build_feed_calldata(cur_blk, &f, &obs);
                             prepared.push((f, obs.source_name, cd));
                         }
                         Err(e) => {
+                            let wait_secs = if let Ok(mut bg) = self.backoff.lock() {
+                                let entry = bg.entry(f.feed_id).or_insert((0, Instant::now()));
+                                entry.0 = entry.0.saturating_add(1);
+                                let secs = (45u64 * (1u64 << entry.0.saturating_sub(1).min(3))).min(300);
+                                entry.1 = Instant::now() + Duration::from_secs(secs);
+                                secs
+                            } else {
+                                60
+                            };
                             warn!(
-                                "⚠ [Slot {}] Skipped feed '{}' ({}): {e}",
+                                "⚠ [Slot {}] Skipped feed '{}' ({}, backoff={}s): {e}",
                                 slot % 5,
                                 f.label,
-                                f.connector.code_str()
+                                f.connector.code_str(),
+                                wait_secs
                             );
                         }
                     }
@@ -540,7 +595,13 @@ impl SuperOracleDaemon {
                 }
             }
         }
-        Ok((cur_blk, staked, feeds.len(), submitted_now))
+
+        // Also synchronize downstream specialized vertical Oracle HFSes (`WeatherOracle` & `EventOracle`)!
+        let downstream =
+            sync_downstream_oracle_hfses(&self.rpc, self.cfg.hfs_registry, cur_blk, slot, hub)
+                .await;
+
+        Ok((cur_blk, staked, feeds.len(), submitted_now, downstream))
     }
 
     /// Executes a single stateless sync + fetch + attest cycle (`--once` or per-interval tick).
@@ -583,6 +644,7 @@ impl SuperOracleDaemon {
                 hub: w_hub.clone(),
                 extra_workers: Vec::new(),
                 snapshot: self.snapshot.clone(),
+                backoff: self.backoff.clone(),
                 seeded_catalog: true,
             };
             extra_tasks.push(tokio::spawn(async move {
@@ -600,7 +662,7 @@ impl SuperOracleDaemon {
             }));
         }
 
-        let (cur_blk, staked, feed_cnt, mut total_submitted) = self
+        let (cur_blk, staked, feed_cnt, mut total_submitted, mut ds_stats) = self
             .tick_single_worker(
                 oracle_registry,
                 super_oracle,
@@ -613,8 +675,10 @@ impl SuperOracleDaemon {
             .await?;
 
         for task in extra_tasks {
-            if let Ok(Ok((_blk, _st, _fc, sub_n))) = task.await {
+            if let Ok(Ok((_blk, _st, _fc, sub_n, sub_ds))) = task.await {
                 total_submitted += sub_n;
+                ds_stats.weather_updates += sub_ds.weather_updates;
+                ds_stats.event_updates += sub_ds.event_updates;
             }
         }
 
@@ -622,12 +686,20 @@ impl SuperOracleDaemon {
             snap.last_chain_block = cur_blk;
             snap.oracle_registry = format!("0x{}", hex::encode(oracle_registry.as_bytes()));
             snap.super_oracle = format!("0x{}", hex::encode(super_oracle.as_bytes()));
+            if let Some(wa) = ds_stats.weather_oracle {
+                snap.weather_oracle = format!("0x{}", hex::encode(wa.as_bytes()));
+            }
+            if let Some(ea) = ds_stats.event_oracle {
+                snap.event_oracle = format!("0x{}", hex::encode(ea.as_bytes()));
+            }
             snap.reporter_identity = format!("0x{}", hex::encode(primary_id.as_bytes()));
             snap.staked_bond_units = staked;
             snap.active_feeds_count = feed_cnt;
             snap.total_submissions_session += total_submitted as u64;
+            snap.downstream_weather_submissions += ds_stats.weather_updates as u64;
+            snap.downstream_event_submissions += ds_stats.event_updates as u64;
         }
-        Ok(total_submitted)
+        Ok(total_submitted + ds_stats.weather_updates + ds_stats.event_updates)
     }
 
     pub async fn print_onchain_status(&self) -> Result<()> {
@@ -635,8 +707,20 @@ impl SuperOracleDaemon {
         let (cur_blk, feeds) = self
             .fetch_all_active_feeds(oracle_registry, H160::zero())
             .await?;
+        let wx_oracle = self
+            .rpc
+            .discover_hfs_by_type(self.cfg.hfs_registry, HFS_TYPE_WEATHER_ORACLE)
+            .await
+            .ok()
+            .flatten();
+        let ev_oracle = self
+            .rpc
+            .discover_hfs_by_type(self.cfg.hfs_registry, HFS_TYPE_EVENT_ORACLE)
+            .await
+            .ok()
+            .flatten();
 
-        println!("=== SuperLexicon Stateless SuperOracle Status (15 Domains) ===");
+        println!("=== SuperLexicon Stateless SuperOracle Status (15 Domains + Downstream HFSes) ===");
         println!("  RPC Endpoint    : {}", self.rpc.rpc_url());
         println!("  Chain Height    : #{cur_blk}");
         println!(
@@ -647,6 +731,32 @@ impl SuperOracleDaemon {
             "  SuperOracle HFS : 0x{}",
             hex::encode(super_oracle.as_bytes())
         );
+        if let Some(wa) = wx_oracle {
+            let pcnt = decode_u64_word(
+                &self
+                    .rpc
+                    .eth_call(wa, &encode_call("perilCount()", &[]))
+                    .await
+                    .unwrap_or_default(),
+            );
+            println!(
+                "  WeatherOracle   : 0x{} ({pcnt} perils)",
+                hex::encode(wa.as_bytes())
+            );
+        }
+        if let Some(ea) = ev_oracle {
+            let ecnt = decode_u64_word(
+                &self
+                    .rpc
+                    .eth_call(ea, &encode_call("eventCount()", &[]))
+                    .await
+                    .unwrap_or_default(),
+            );
+            println!(
+                "  EventOracle     : 0x{} ({ecnt} events)",
+                hex::encode(ea.as_bytes())
+            );
+        }
         println!("  Active Feeds    : {}", feeds.len());
 
         for f in &feeds {

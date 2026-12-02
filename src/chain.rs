@@ -569,12 +569,20 @@ impl OracleRpcClient {
         self.send_and_wait(&raw, Duration::from_secs(35)).await
     }
 
+    fn encode_hfs_type_id(type_name: &str) -> [u8; 32] {
+        let mut b = [0u8; 32];
+        let raw = type_name.as_bytes();
+        let n = raw.len().min(32);
+        b[..n].copy_from_slice(&raw[..n]);
+        b
+    }
+
     pub async fn discover_oracle_contracts(
         &self,
         hfs_registry: H160,
     ) -> Result<(Option<H160>, Option<H160>)> {
-        let oreg_type = keccak256(HFS_TYPE_ORACLE_REGISTRY.as_bytes());
-        let sora_type = keccak256(HFS_TYPE_SUPER_ORACLE.as_bytes());
+        let oreg_type = Self::encode_hfs_type_id(HFS_TYPE_ORACLE_REGISTRY);
+        let sora_type = Self::encode_hfs_type_id(HFS_TYPE_SUPER_ORACLE);
 
         let cd_oreg = encode_call(
             "getInstancesByType(bytes32,uint64,uint64)",

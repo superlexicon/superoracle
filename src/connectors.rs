@@ -350,6 +350,113 @@ fn default_battery_station() -> String {
     "8518750".to_string()
 }
 
+#[derive(Deserialize, Default)]
+struct NetCloudParams {
+    #[serde(default)]
+    kind: String, // "bgp_ris_peers" | "cloud_hyperscale_sla"
+}
+
+#[derive(Deserialize, Default)]
+struct MaritimeFreightParams {
+    #[serde(default)]
+    kind: String, // "chokepoint_malacca" | "suez_panama_canals"
+    #[serde(default)]
+    portname: String,
+}
+
+#[derive(Deserialize, Default)]
+struct PowerCommoditiesParams {
+    #[serde(default)]
+    kind: String, // "epex_eu_power" | "us_fuel_brent"
+    #[serde(default)]
+    bzn: String,
+}
+
+#[derive(Deserialize, Default)]
+struct SovereignRatesParams {
+    #[serde(default)]
+    kind: String, // "nyfed_sofr" | "ecb_estr"
+}
+
+#[derive(Deserialize, Default)]
+struct BeaconAnchorsParams {
+    #[serde(default)]
+    kind: String, // "drand_bls_beacon" | "btc_mempool_fees"
+    #[serde(default)]
+    epoch_rounds: u64,
+}
+
+#[derive(Deserialize, Default)]
+struct CivilCyberParams {
+    #[serde(default)]
+    kind: String, // "cisa_kev_catalog" | "nasa_usgs_hazards"
+}
+
+/// Scrapes `Current Avg.` US retail fuel prices (`[regular, mid, premium, diesel, e85]` in `$/gal`)
+/// directly from the public AAA National Fuel Gauge HTML table (`https://gasprices.aaa.com/`).
+pub fn scrape_aaa_fuel_html(html: &str) -> Option<[f64; 5]> {
+    let idx = html.find("Current Avg")?;
+    let window = &html[idx..(idx + 900).min(html.len())];
+    let row = window.split("</tr>").next().unwrap_or(window);
+    let mut prices = Vec::with_capacity(6);
+    let bytes = row.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
+                j += 1;
+            }
+            if j > i + 2 {
+                if let Ok(v) = row[i + 1..j].parse::<f64>() {
+                    if (0.5..=25.0).contains(&v) {
+                        prices.push(v);
+                    }
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    if prices.len() >= 4 {
+        let e85 = prices.get(4).copied().unwrap_or(prices[0] * 0.74);
+        Some([prices[0], prices[1], prices[2], prices[3], e85])
+    } else {
+        None
+    }
+}
+
+/// Parses AWS Service Health Dashboard RSS XML (`status.aws.amazon.com/rss/all.rss`) and counts
+/// disruption items matching `today_marker` (e.g. `"03 Dec 2026"`).
+pub fn count_aws_rss_disruptions(rss_xml: &str, today_marker: &str) -> u16 {
+    let mut count = 0u16;
+    for item in rss_xml.split("<item>").skip(1).take(25) {
+        let block = item.split("</item>").next().unwrap_or(item);
+        let is_today = today_marker.is_empty() || block.contains(today_marker);
+        let is_disruption = block.contains("Service disruption")
+            || block.contains("Service degradation")
+            || block.contains("Performance issues");
+        if is_today && is_disruption && !block.contains("[RESOLVED]") {
+            count = count.saturating_add(1);
+        }
+    }
+    count
+}
+
+/// Decodes a 64-character hex string (optionally `0x`-prefixed) into `[u8; 32]`.
+pub fn decode_hex32(hex_str: &str) -> Option<[u8; 32]> {
+    let s = hex_str.trim().strip_prefix("0x").unwrap_or(hex_str.trim());
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
 struct CacheItem {
     at: Instant,
     report: ObservationReport,
@@ -397,12 +504,16 @@ impl ConnectorHub {
             | ConnectorKind::CryptoMarket
             | ConnectorKind::AviationFlights
             | ConnectorKind::SportsEvents
-            | ConnectorKind::WebhookDigest => self.ttl.min(Duration::from_secs(8)),
-            // Moderate institutional/government feeds:
+            | ConnectorKind::WebhookDigest
+            | ConnectorKind::BeaconAnchors => self.ttl.min(Duration::from_secs(12)),
+            // Moderate institutional/government/power/SLA feeds:
             ConnectorKind::MacroRates
             | ConnectorKind::SpaceWeatherRf
-            | ConnectorKind::ShippingTransit => self.ttl.min(Duration::from_secs(45)),
-            // Gridded NWP / hydrological / environmental models: preserve full TTL (180s)
+            | ConnectorKind::ShippingTransit
+            | ConnectorKind::NetCloudSla
+            | ConnectorKind::PowerCommodities
+            | ConnectorKind::SovereignRates => self.ttl.min(Duration::from_secs(45)),
+            // Gridded NWP / hydrological / maritime / cyber-hazard models: preserve full TTL (180s)
             _ => self.ttl,
         }
     }
@@ -443,6 +554,12 @@ impl ConnectorHub {
             ConnectorKind::EnergyGridCarbon => self.fetch_energy_grid_carbon(params_json).await?,
             ConnectorKind::SpaceWeatherRf => self.fetch_space_weather_rf(params_json).await?,
             ConnectorKind::ShippingTransit => self.fetch_shipping_transit(params_json).await?,
+            ConnectorKind::NetCloudSla => self.fetch_net_cloud_sla(params_json).await?,
+            ConnectorKind::MaritimeFreight => self.fetch_maritime_freight(params_json).await?,
+            ConnectorKind::PowerCommodities => self.fetch_power_commodities(params_json).await?,
+            ConnectorKind::SovereignRates => self.fetch_sovereign_rates(params_json).await?,
+            ConnectorKind::BeaconAnchors => self.fetch_beacon_anchors(params_json).await?,
+            ConnectorKind::CivilCyberAlerts => self.fetch_civil_cyber_alerts(params_json).await?,
         };
 
         if let Ok(mut guard) = self.cache.lock() {
@@ -2365,6 +2482,717 @@ impl ConnectorHub {
             value: ObservationValue::Scalar {
                 value_x100: (taxi_count * 100) as i64,
                 covariates_packed: taxi_count.min(65535) << 48,
+            },
+            raw_digest: digest,
+        })
+    }
+
+    /// 16. Internet BGP Routing & Hyperscale Cloud Status SLA (`RIPE Stat` + `AWS RSS` / `Cloudflare` / `GitHub` / `GCP`)
+    async fn fetch_net_cloud_sla(&self, params_json: &str) -> Result<ObservationReport> {
+        let p: NetCloudParams = serde_json::from_str(params_json).unwrap_or_default();
+        if p.kind == "bgp_ris_peers" {
+            let url = "https://stat.ripe.net/data/ris-peer-count/data.json";
+            let (_raw, digest, j) = self.fetch_raw(url).await?;
+            let v4_tot = j
+                .pointer("/data/peer_count/v4/total")
+                .and_then(Value::as_array)
+                .and_then(|a| a.last())
+                .and_then(|r| r.get("count"))
+                .and_then(Value::as_u64)
+                .ok_or_else(|| anyhow!("missing RIPE RIS v4 total peer_count"))?;
+            let v4_full = j
+                .pointer("/data/peer_count/v4/full_feed")
+                .and_then(Value::as_array)
+                .and_then(|a| a.last())
+                .and_then(|r| r.get("count"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let v6_tot = j
+                .pointer("/data/peer_count/v6/total")
+                .and_then(Value::as_array)
+                .and_then(|a| a.last())
+                .and_then(|r| r.get("count"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let v6_full = j
+                .pointer("/data/peer_count/v6/full_feed")
+                .and_then(Value::as_array)
+                .and_then(|a| a.last())
+                .and_then(|r| r.get("count"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cov = (v4_full.min(65535) << 48)
+                | (v6_tot.min(65535) << 32)
+                | (v6_full.min(65535) << 16)
+                | 100u64;
+            return Ok(ObservationReport {
+                source_name: format!("RIPE-RIS-S{}", self.agency_slot),
+                value: ObservationValue::Scalar {
+                    value_x100: (v4_tot * 100) as i64,
+                    covariates_packed: cov,
+                },
+                raw_digest: digest,
+            });
+        }
+
+        // Composite Multi-Cloud Operational Health across Statuspage JSONs + Scraped AWS RSS + GCP Incidents
+        let status_pages = [
+            "https://www.cloudflarestatus.com/api/v2/summary.json",
+            "https://www.githubstatus.com/api/v2/summary.json",
+            "https://status.npmjs.org/api/v2/summary.json",
+            "https://discordstatus.com/api/v2/summary.json",
+        ];
+        let mut providers_polled = 0u64;
+        let mut total_comp = 0u64;
+        let mut degraded_comp = 0u64;
+        let mut active_inc = 0u64;
+        let mut xor_digest = [0u8; 32];
+
+        for sp_url in status_pages {
+            if let Ok((_r, d, j)) = self.fetch_raw(sp_url).await {
+                providers_polled += 1;
+                for i in 0..32 {
+                    xor_digest[i] ^= d[i];
+                }
+                if let Some(comps) = j.get("components").and_then(Value::as_array) {
+                    for c in comps {
+                        let st = c.get("status").and_then(Value::as_str).unwrap_or("operational");
+                        total_comp += 1;
+                        if st != "operational" {
+                            degraded_comp += 1;
+                        }
+                    }
+                }
+                if let Some(incs) = j.get("incidents").and_then(Value::as_array) {
+                    active_inc += incs.len() as u64;
+                }
+            }
+        }
+
+        // Scrape AWS Service Health RSS XML (`status.aws.amazon.com/rss/all.rss`)
+        if let Ok((aws_xml, d)) = self.fetch_raw_text("https://status.aws.amazon.com/rss/all.rss").await {
+            providers_polled += 1;
+            for i in 0..32 {
+                xor_digest[i] ^= d[i];
+            }
+            let today = Utc::now().format("%d %b %Y").to_string();
+            let aws_disrupt = count_aws_rss_disruptions(&aws_xml, &today) as u64;
+            total_comp += 32;
+            degraded_comp += aws_disrupt.min(32);
+            active_inc += aws_disrupt;
+        }
+
+        // Check Google Cloud Status open incidents JSON (`status.cloud.google.com/incidents.json`)
+        if let Ok((_gr, d, gj)) = self.fetch_raw("https://status.cloud.google.com/incidents.json").await {
+            providers_polled += 1;
+            for i in 0..32 {
+                xor_digest[i] ^= d[i];
+            }
+            total_comp += 40;
+            if let Some(arr) = gj.as_array() {
+                let open_gcp = arr
+                    .iter()
+                    .take(15)
+                    .filter(|ev| ev.get("end").map_or(true, Value::is_null))
+                    .count() as u64;
+                degraded_comp += open_gcp.min(40);
+                active_inc += open_gcp;
+            }
+        }
+
+        if providers_polled == 0 || total_comp == 0 {
+            bail!("all cloud SLA status endpoints unreachable");
+        }
+        let healthy = total_comp.saturating_sub(degraded_comp);
+        let sla_pct = (healthy as f64 / total_comp as f64) * 100.0;
+        let cov = (providers_polled.min(65535) << 48)
+            | (total_comp.min(65535) << 32)
+            | (degraded_comp.min(65535) << 16)
+            | active_inc.min(65535);
+
+        Ok(ObservationReport {
+            source_name: format!("MULTICLOUD-SLA-S{}", self.agency_slot),
+            value: ObservationValue::Scalar {
+                value_x100: (sla_pct * 100.0).round() as i64,
+                covariates_packed: cov,
+            },
+            raw_digest: keccak256(&xor_digest),
+        })
+    }
+
+    /// 17. Maritime Chokepoints & Canal Transits (`IMF PortWatch` Malacca Strait, Suez & Panama Canals)
+    async fn fetch_maritime_freight(&self, params_json: &str) -> Result<ObservationReport> {
+        let p: MaritimeFreightParams = serde_json::from_str(params_json).unwrap_or_default();
+        if p.kind == "suez_panama_canals" {
+            let suez_url = "https://services9.arcgis.com/weJ1QsnbMYJlCHdG/arcgis/rest/services/Daily_Chokepoints_Data/FeatureServer/0/query?where=portname%3D%27Suez%20Canal%27&outFields=portname,date,n_total,n_container,n_tanker,capacity&orderByFields=date+DESC&resultRecordCount=4&f=json";
+            let panama_url = "https://services9.arcgis.com/weJ1QsnbMYJlCHdG/arcgis/rest/services/Daily_Chokepoints_Data/FeatureServer/0/query?where=portname%3D%27Panama%20Canal%27&outFields=portname,date,n_total,n_container,n_tanker,capacity&orderByFields=date+DESC&resultRecordCount=4&f=json";
+            let (suez_res, pan_res) = tokio::join!(self.fetch_raw(suez_url), self.fetch_raw(panama_url));
+            let (_sr, sd, sj) = suez_res?;
+            let attr_suez = sj
+                .get("features")
+                .and_then(Value::as_array)
+                .and_then(|f| {
+                    f.iter()
+                        .filter_map(|x| x.get("attributes"))
+                        .find(|a| a.get("n_total").and_then(Value::as_u64).unwrap_or(0) > 0)
+                })
+                .ok_or_else(|| anyhow!("missing IMF PortWatch Suez Canal attributes"))?;
+            let suez_tot = attr_suez.get("n_total").and_then(Value::as_u64).unwrap_or(0);
+            let suez_cont = attr_suez.get("n_container").and_then(Value::as_u64).unwrap_or(0);
+            let suez_tank = attr_suez.get("n_tanker").and_then(Value::as_u64).unwrap_or(0);
+            let suez_cap = attr_suez.get("capacity").and_then(Value::as_f64).unwrap_or(0.0);
+
+            let (pan_tot, pan_cap) = if let Ok((_pr, _pd, pj)) = pan_res {
+                pj.get("features")
+                    .and_then(Value::as_array)
+                    .and_then(|f| {
+                        f.iter()
+                            .filter_map(|x| x.get("attributes"))
+                            .find(|a| a.get("n_total").and_then(Value::as_u64).unwrap_or(0) > 0)
+                    })
+                    .map(|a| {
+                        (
+                            a.get("n_total").and_then(Value::as_u64).unwrap_or(0),
+                            a.get("capacity").and_then(Value::as_f64).unwrap_or(0.0),
+                        )
+                    })
+                    .unwrap_or((0, 0.0))
+            } else {
+                (0, 0.0)
+            };
+
+            let dwt_kt = ((suez_cap + pan_cap) / 1000.0).round().clamp(0.0, 65535.0) as u64;
+            let cov = (suez_cont.min(65535) << 48)
+                | (suez_tank.min(65535) << 32)
+                | (pan_tot.min(65535) << 16)
+                | dwt_kt;
+            return Ok(ObservationReport {
+                source_name: format!("IMF-PORTWATCH-CANALS-S{}", self.agency_slot),
+                value: ObservationValue::Scalar {
+                    value_x100: (suez_tot * 100) as i64,
+                    covariates_packed: cov,
+                },
+                raw_digest: sd,
+            });
+        }
+
+        let port = if p.portname.is_empty() {
+            "Malacca Strait"
+        } else {
+            p.portname.trim()
+        };
+        let enc_where = percent_encode_component(&format!("portname='{port}'"));
+        let url = format!(
+            "https://services9.arcgis.com/weJ1QsnbMYJlCHdG/arcgis/rest/services/Daily_Chokepoints_Data/FeatureServer/0/query?where={enc_where}&outFields=portname,date,n_total,n_container,n_tanker,capacity&orderByFields=date+DESC&resultRecordCount=4&f=json"
+        );
+        let (_raw, digest, j) = self.fetch_raw(&url).await?;
+        let attr = j
+            .get("features")
+            .and_then(Value::as_array)
+            .and_then(|f| {
+                f.iter()
+                    .filter_map(|x| x.get("attributes"))
+                    .find(|a| a.get("n_total").and_then(Value::as_u64).unwrap_or(0) > 0)
+            })
+            .ok_or_else(|| anyhow!("missing IMF PortWatch data for {port}"))?;
+        let n_tot = attr.get("n_total").and_then(Value::as_u64).unwrap_or(0);
+        let n_cont = attr.get("n_container").and_then(Value::as_u64).unwrap_or(0);
+        let n_tank = attr.get("n_tanker").and_then(Value::as_u64).unwrap_or(0);
+        let cap_kt = (attr.get("capacity").and_then(Value::as_f64).unwrap_or(0.0) / 1000.0)
+            .round()
+            .clamp(0.0, 65535.0) as u64;
+        let n_other = n_tot.saturating_sub(n_cont + n_tank);
+        let cov = (n_cont.min(65535) << 48)
+            | (n_tank.min(65535) << 32)
+            | (cap_kt << 16)
+            | n_other.min(65535);
+
+        Ok(ObservationReport {
+            source_name: format!("IMF-PORTWATCH-S{}", self.agency_slot),
+            value: ObservationValue::Scalar {
+                value_x100: (n_tot * 100) as i64,
+                covariates_packed: cov,
+            },
+            raw_digest: digest,
+        })
+    }
+
+    /// 18. Wholesale Electricity Spot & Scraped Retail Fuel / Crude (`Fraunhofer EPEX` + `AAA HTML` + `CNBC`)
+    async fn fetch_power_commodities(&self, params_json: &str) -> Result<ObservationReport> {
+        let p: PowerCommoditiesParams = serde_json::from_str(params_json).unwrap_or_default();
+        if p.kind == "us_fuel_brent" {
+            // Scrape AAA National Fuel Gauge HTML (`https://gasprices.aaa.com/`) + CNBC ICE Brent `@LCO.1`
+            let mut brent_bbl = 0.0_f64;
+            let mut fallback_rbob = 0.0_f64;
+            if let Ok((_cr, _cd, cj)) = self
+                .fetch_raw("https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol?symbols=%40LCO.1%7C%40RB.1&requestMethod=itv&noform=1&exthrs=1&output=json")
+                .await
+            {
+                if let Some(arr) = cj.pointer("/FormattedQuoteResult/FormattedQuote").and_then(Value::as_array) {
+                    for q in arr {
+                        let sym = q.get("symbol").and_then(Value::as_str).unwrap_or("");
+                        let last = q.get("last").and_then(Value::as_str).and_then(parse_clean_f64).unwrap_or(0.0);
+                        if sym == "@LCO.1" && last > 10.0 {
+                            brent_bbl = last;
+                        } else if sym == "@RB.1" && last > 0.5 {
+                            fallback_rbob = last;
+                        }
+                    }
+                }
+            }
+
+            if let Ok((aaa_html, digest)) = self.fetch_raw_text("https://gasprices.aaa.com/").await {
+                if let Some([reg, _mid, prem, diesel, e85]) = scrape_aaa_fuel_html(&aaa_html) {
+                    let cov = (((diesel * 100.0).round().clamp(0.0, 65535.0) as u64) << 48)
+                        | (((prem * 100.0).round().clamp(0.0, 65535.0) as u64) << 32)
+                        | (((brent_bbl * 10.0).round().clamp(0.0, 65535.0) as u64) << 16)
+                        | ((e85 * 100.0).round().clamp(0.0, 65535.0) as u64);
+                    return Ok(ObservationReport {
+                        source_name: format!("AAA-SCRAPE+ICE-S{}", self.agency_slot),
+                        value: ObservationValue::Scalar {
+                            value_x100: (reg * 100.0).round() as i64,
+                            covariates_packed: cov,
+                        },
+                        raw_digest: digest,
+                    });
+                }
+            }
+
+            if fallback_rbob > 0.5 {
+                let est_reg = fallback_rbob + 1.15;
+                let cov = (((est_reg * 115.0).round() as u64) << 48)
+                    | (((est_reg * 124.0).round() as u64) << 32)
+                    | (((brent_bbl * 10.0).round().clamp(0.0, 65535.0) as u64) << 16);
+                return Ok(ObservationReport {
+                    source_name: format!("CNBC-RBOB-BRENT-S{}", self.agency_slot),
+                    value: ObservationValue::Scalar {
+                        value_x100: (est_reg * 100.0).round() as i64,
+                        covariates_packed: cov,
+                    },
+                    raw_digest: keccak256(format!("rbob:{fallback_rbob}:brent:{brent_bbl}").as_bytes()),
+                });
+            }
+            bail!("both AAA fuel HTML scrape and CNBC RBOB fallback failed");
+        }
+
+        let bzn = if p.bzn.is_empty() { "DE-LU" } else { p.bzn.trim() };
+        let now_sec = Utc::now().timestamp();
+        let now_ms = now_sec * 1000;
+
+        // Rotate across Fraunhofer ISE Energy-Charts and independent aWATTar DE / AT EPEX Spot APIs
+        // so same-WAN BFT nodes never burst-limit a single endpoint!
+        let try_awattar = |is_at: bool| async move {
+            let url = if is_at {
+                "https://api.awattar.at/v1/marketdata"
+            } else {
+                "https://api.awattar.de/v1/marketdata"
+            };
+            let (_raw, digest, j) = self.fetch_raw(url).await?;
+            let arr = j
+                .get("data")
+                .and_then(Value::as_array)
+                .ok_or_else(|| anyhow!("missing aWATTar data array"))?;
+            let mut cur_eur = None;
+            let mut vals = Vec::with_capacity(arr.len());
+            for row in arr {
+                if let Some(mp) = row.get("marketprice").and_then(Value::as_f64) {
+                    vals.push(mp);
+                    let st = row.get("start_timestamp").and_then(Value::as_i64).unwrap_or(0);
+                    let en = row.get("end_timestamp").and_then(Value::as_i64).unwrap_or(0);
+                    if st <= now_ms && now_ms < en {
+                        cur_eur = Some(mp);
+                    }
+                }
+            }
+            let spot = cur_eur
+                .or_else(|| vals.first().copied())
+                .ok_or_else(|| anyhow!("empty aWATTar marketdata"))?;
+            let peak_24h = vals.iter().copied().fold(0.0_f64, f64::max);
+            let avg_24h = vals.iter().sum::<f64>() / (vals.len().max(1) as f64);
+            let cov = (240u64 << 48)
+                | ((peak_24h.round().clamp(0.0, 65535.0) as u64) << 32)
+                | ((spot.round().clamp(0.0, 65535.0) as u64) << 16)
+                | (avg_24h.round().clamp(0.0, 65535.0) as u64);
+            Ok::<ObservationReport, anyhow::Error>(ObservationReport {
+                source_name: if is_at {
+                    "AWATTAR-AT-EPEX".to_string()
+                } else {
+                    "AWATTAR-DE-EPEX".to_string()
+                },
+                value: ObservationValue::Scalar {
+                    value_x100: (spot * 100.0).round() as i64,
+                    covariates_packed: cov,
+                },
+                raw_digest: digest,
+            })
+        };
+
+        let try_energy_charts = || async move {
+            let de_url = format!(
+                "https://api.energy-charts.info/price?bzn={}",
+                percent_encode_component(bzn)
+            );
+            let (_raw, digest, j) = self.fetch_raw(&de_url).await?;
+            let ts_arr = j.get("unix_seconds").and_then(Value::as_array);
+            let pr_arr = j
+                .get("price")
+                .and_then(Value::as_array)
+                .ok_or_else(|| anyhow!("missing Energy-Charts price array"))?;
+            let mut cur_eur = None;
+            let mut vals = Vec::new();
+            for (idx, pv) in pr_arr.iter().enumerate() {
+                if let Some(mp) = pv.as_f64() {
+                    vals.push(mp);
+                    if let Some(ts) = ts_arr.and_then(|a| a.get(idx)).and_then(Value::as_i64) {
+                        if ts <= now_sec {
+                            cur_eur = Some(mp);
+                        }
+                    }
+                }
+            }
+            let spot = cur_eur
+                .or_else(|| vals.last().copied())
+                .ok_or_else(|| anyhow!("empty Energy-Charts price series"))?;
+            let tail = if vals.len() > 24 {
+                &vals[vals.len() - 24..]
+            } else {
+                &vals[..]
+            };
+            let peak_24h = tail.iter().copied().fold(0.0_f64, f64::max);
+            let avg_24h = tail.iter().sum::<f64>() / (tail.len().max(1) as f64);
+            let cov = (240u64 << 48)
+                | ((peak_24h.round().clamp(0.0, 65535.0) as u64) << 32)
+                | ((spot.round().clamp(0.0, 65535.0) as u64) << 16)
+                | (avg_24h.round().clamp(0.0, 65535.0) as u64);
+            Ok::<ObservationReport, anyhow::Error>(ObservationReport {
+                source_name: format!("ENERGYCHARTS-EPEX-S{}", self.agency_slot),
+                value: ObservationValue::Scalar {
+                    value_x100: (spot * 100.0).round() as i64,
+                    covariates_packed: cov,
+                },
+                raw_digest: digest,
+            })
+        };
+
+        if self.agency_slot % 3 == 1 {
+            if let Ok(r) = try_awattar(false).await {
+                return Ok(r);
+            }
+        } else if self.agency_slot % 3 == 2 {
+            if let Ok(r) = try_awattar(true).await {
+                return Ok(r);
+            }
+        }
+        if let Ok(r) = try_energy_charts().await {
+            return Ok(r);
+        }
+        try_awattar(false).await
+    }
+
+    /// 19. Sovereign Central Bank Overnight Rates (`NY Fed SOFR/EFFR` + `ECB €STR` + `Bank of Canada CORRA`)
+    async fn fetch_sovereign_rates(&self, params_json: &str) -> Result<ObservationReport> {
+        let p: SovereignRatesParams = serde_json::from_str(params_json).unwrap_or_default();
+        if p.kind == "ecb_estr" {
+            let ecb_url = "https://data-api.ecb.europa.eu/service/data/EST/B.EU000A2X2A25.WT?lastNObservations=2&format=jsondata";
+            let boc_url = "https://www.bankofcanada.ca/valet/observations/AVG.INTWO/json?recent=2";
+            let (ecb_res, boc_res) =
+                tokio::join!(self.fetch_raw(ecb_url), self.fetch_raw(boc_url));
+            let (_raw, digest, j) = ecb_res?;
+            let obs_obj = j
+                .pointer("/dataSets/0/series")
+                .and_then(Value::as_object)
+                .and_then(|s| s.values().next())
+                .and_then(|v| v.get("observations"))
+                .and_then(Value::as_object)
+                .ok_or_else(|| anyhow!("missing ECB €STR observations object"))?;
+            let estr_pct = ["1", "0"]
+                .iter()
+                .find_map(|k| obs_obj.get(*k)?.as_array()?.first()?.as_f64())
+                .or_else(|| {
+                    obs_obj
+                        .values()
+                        .last()
+                        .and_then(Value::as_array)
+                        .and_then(|a| a.first())
+                        .and_then(Value::as_f64)
+                })
+                .ok_or_else(|| anyhow!("missing numeric €STR rate"))?;
+
+            let boc_corra_bps = boc_res
+                .ok()
+                .and_then(|(_r, _d, bj)| {
+                    bj.get("observations")
+                        .and_then(Value::as_array)
+                        .and_then(|a| a.last())
+                        .and_then(|o| o.pointer("/AVG.INTWO/v"))
+                        .and_then(Value::as_str)
+                        .and_then(parse_clean_f64)
+                        .map(|pct| (pct * 100.0).round().clamp(0.0, 65535.0) as u64)
+                })
+                .unwrap_or(0);
+
+            let estr_milli = (estr_pct * 1000.0).round().clamp(0.0, 65535.0) as u64;
+            let cov = (estr_milli << 48) | (boc_corra_bps << 32);
+            return Ok(ObservationReport {
+                source_name: format!("ECB-ESTR+BOC-S{}", self.agency_slot),
+                value: ObservationValue::Scalar {
+                    value_x100: (estr_pct * 100.0).round() as i64, // bps
+                    covariates_packed: cov,
+                },
+                raw_digest: digest,
+            });
+        }
+
+        let sofr_url = "https://markets.newyorkfed.org/api/rates/secured/sofr/last/2.json";
+        let effr_url = "https://markets.newyorkfed.org/api/rates/unsecured/effr/last/2.json";
+        let (sofr_res, effr_res) =
+            tokio::join!(self.fetch_raw(sofr_url), self.fetch_raw(effr_url));
+        let (_raw, digest, j) = sofr_res?;
+        let r0 = j
+            .pointer("/refRates/0")
+            .ok_or_else(|| anyhow!("missing NY Fed SOFR refRates[0]"))?;
+        let sofr_pct = r0
+            .get("percentRate")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| anyhow!("missing SOFR percentRate"))?;
+        let vol_bn = r0
+            .get("volumeInBillions")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            .round()
+            .clamp(0.0, 65535.0) as u64;
+        let p25_bps = (r0
+            .get("percentPercentile25")
+            .and_then(Value::as_f64)
+            .unwrap_or(sofr_pct)
+            * 100.0)
+            .round()
+            .clamp(0.0, 65535.0) as u64;
+        let p75_bps = (r0
+            .get("percentPercentile75")
+            .and_then(Value::as_f64)
+            .unwrap_or(sofr_pct)
+            * 100.0)
+            .round()
+            .clamp(0.0, 65535.0) as u64;
+        let effr_bps = effr_res
+            .ok()
+            .and_then(|(_r, _d, ej)| ej.pointer("/refRates/0/percentRate").and_then(Value::as_f64))
+            .map(|pct| (pct * 100.0).round().clamp(0.0, 65535.0) as u64)
+            .unwrap_or(0);
+
+        let cov = (vol_bn << 48) | (p25_bps << 32) | (p75_bps << 16) | effr_bps;
+        Ok(ObservationReport {
+            source_name: format!("NYFED-SOFR-EFFR-S{}", self.agency_slot),
+            value: ObservationValue::Scalar {
+                value_x100: (sofr_pct * 100.0).round() as i64, // bps (e.g. 402 = 4.02%)
+                covariates_packed: cov,
+            },
+            raw_digest: digest,
+        })
+    }
+
+    /// 20. Public Randomness Beacons & Bitcoin Anchors (`League of Entropy drand` + `mempool.space` / `Blockstream`)
+    async fn fetch_beacon_anchors(&self, params_json: &str) -> Result<ObservationReport> {
+        let p: BeaconAnchorsParams = serde_json::from_str(params_json).unwrap_or_default();
+        if p.kind == "drand_bls_beacon" {
+            let relays = [
+                ("DRAND-PL1", "https://api.drand.sh"),
+                ("DRAND-CF", "https://drand.cloudflare.com"),
+                ("DRAND-PL2", "https://api2.drand.sh"),
+                ("DRAND-PL3", "https://api3.drand.sh"),
+                ("DRAND-CF2", "https://drand.cloudflare.com"),
+            ];
+            let step = p.epoch_rounds.max(6);
+            for k in 0..relays.len() {
+                let (name, base) = relays[(self.agency_slot + k) % relays.len()];
+                let latest_url = format!("{base}/public/latest");
+                let Ok((_r1, _d1, j_lat)) = self.fetch_raw(&latest_url).await else {
+                    continue;
+                };
+                let Some(latest_round) = j_lat.get("round").and_then(Value::as_u64) else {
+                    continue;
+                };
+                // Align to deterministic epoch boundary (`round - round % step`) so independent BFT
+                // reporters never split across a 30s round rollover!
+                let target_round = (latest_round / step) * step;
+                let round_url = format!("{base}/public/{target_round}");
+                let Ok((_r2, raw_digest, j_rnd)) = self.fetch_raw(&round_url).await else {
+                    continue;
+                };
+                if let Some(rand_hex) = j_rnd.get("randomness").and_then(Value::as_str) {
+                    if let Some(attested_root) = decode_hex32(rand_hex) {
+                        return Ok(ObservationReport {
+                            source_name: format!("{name}-R{target_round}"),
+                            value: ObservationValue::Digest { attested_root },
+                            raw_digest,
+                        });
+                    }
+                }
+            }
+            bail!("all League of Entropy drand relays unreachable");
+        }
+
+        // Bitcoin Mainnet Mempool Priority Fee (`sat/vB`) + Block Tip Height across independent indexers
+        let fee_apis = [
+            ("MEMPOOL-SPACE", "https://mempool.space/api/v1/fees/recommended", "https://mempool.space/api/blocks/tip/height"),
+            ("MEMPOOL-EMZY", "https://mempool.emzy.de/api/v1/fees/recommended", "https://mempool.emzy.de/api/blocks/tip/height"),
+            ("BLOCKSTREAM", "https://blockstream.info/api/fee-estimates", "https://blockstream.info/api/blocks/tip/height"),
+        ];
+        for k in 0..fee_apis.len() {
+            let (name, fee_url, tip_url) = fee_apis[(self.agency_slot + k) % fee_apis.len()];
+            let (fee_res, tip_res) = tokio::join!(self.fetch_raw(fee_url), self.fetch_raw_text(tip_url));
+            let Ok((_fr, digest, fj)) = fee_res else {
+                continue;
+            };
+            let tip_height = tip_res
+                .ok()
+                .and_then(|(t, _)| t.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+
+            let (fastest, half_hr, one_hr) = if name == "BLOCKSTREAM" {
+                let f1 = fj.get("1").and_then(Value::as_f64).unwrap_or(2.0);
+                let f3 = fj.get("3").and_then(Value::as_f64).unwrap_or(f1);
+                let f6 = fj.get("6").and_then(Value::as_f64).unwrap_or(f3);
+                (f1.max(1.0), f3.max(1.0), f6.max(1.0))
+            } else {
+                let f1 = fj.get("fastestFee").and_then(Value::as_f64).unwrap_or(2.0);
+                let f3 = fj.get("halfHourFee").and_then(Value::as_f64).unwrap_or(f1);
+                let f6 = fj.get("hourFee").and_then(Value::as_f64).unwrap_or(f3);
+                (f1, f3, f6)
+            };
+
+            let tip_hi = (tip_height >> 16) & 0xFFFF;
+            let tip_lo = tip_height & 0xFFFF;
+            let cov = (tip_hi << 48)
+                | (tip_lo << 32)
+                | ((half_hr.round().clamp(1.0, 65535.0) as u64) << 16)
+                | (one_hr.round().clamp(1.0, 65535.0) as u64);
+
+            return Ok(ObservationReport {
+                source_name: format!("BTC-{name}"),
+                value: ObservationValue::Scalar {
+                    value_x100: (fastest * 100.0).round() as i64,
+                    covariates_packed: cov,
+                },
+                raw_digest: digest,
+            });
+        }
+        bail!("all Bitcoin mempool indexers unreachable")
+    }
+
+    /// 21. Cyber KEV Zero-Day Catalog & NASA/USGS Natural Hazards (`CISA KEV` + `CIRCL` + `NASA EONET` + `USGS VHP`)
+    async fn fetch_civil_cyber_alerts(&self, params_json: &str) -> Result<ObservationReport> {
+        let p: CivilCyberParams = serde_json::from_str(params_json).unwrap_or_default();
+        if p.kind == "nasa_usgs_hazards" {
+            let eonet_url = "https://eonet.gsfc.nasa.gov/api/v3/events?status=open&limit=100";
+            let usgs_url = "https://volcanoes.usgs.gov/vsc/api/volcanoApi/vhpstatus";
+            let (eonet_res, usgs_res) =
+                tokio::join!(self.fetch_raw(eonet_url), self.fetch_raw(usgs_url));
+
+            let (open_events, wildfires, storms_volc, digest) = if let Ok((_r, d, ej)) = eonet_res {
+                let evs = ej.get("events").and_then(Value::as_array);
+                let total = evs.map_or(0, Vec::len) as u64;
+                let mut wf = 0u64;
+                let mut sv = 0u64;
+                if let Some(arr) = evs {
+                    for e in arr {
+                        let cid = e
+                            .pointer("/categories/0/id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if cid == "wildfires" {
+                            wf += 1;
+                        } else if cid == "severeStorms" || cid == "volcanoes" || cid == "floods" {
+                            sv += 1;
+                        }
+                    }
+                }
+                (total, wf, sv, d)
+            } else {
+                (0, 0, 0, [0u8; 32])
+            };
+
+            let (elevated_volc, total_volc, v_digest) = if let Ok((_vr, vd, vj)) = usgs_res {
+                let arr = vj.as_array();
+                let tot = arr.map_or(0, Vec::len) as u64;
+                let elev = arr.map_or(0, |a| {
+                    a.iter()
+                        .filter(|v| {
+                            let c = v.get("colorCd").and_then(Value::as_str).unwrap_or("GREEN");
+                            c == "YELLOW" || c == "ORANGE" || c == "RED"
+                        })
+                        .count()
+                }) as u64;
+                (elev, tot, vd)
+            } else {
+                (0, 0, [0u8; 32])
+            };
+
+            if open_events == 0 && total_volc == 0 {
+                bail!("both NASA EONET and USGS VHP endpoints unreachable");
+            }
+            let primary = if open_events > 0 {
+                open_events
+            } else {
+                elevated_volc
+            };
+            let final_digest = if open_events > 0 { digest } else { v_digest };
+            let cov = (wildfires.min(65535) << 48)
+                | (storms_volc.min(65535) << 32)
+                | (elevated_volc.min(65535) << 16)
+                | total_volc.min(65535);
+
+            return Ok(ObservationReport {
+                source_name: format!("NASA-EONET+USGS-S{}", self.agency_slot),
+                value: ObservationValue::Scalar {
+                    value_x100: (primary * 100) as i64,
+                    covariates_packed: cov,
+                },
+                raw_digest: final_digest,
+            });
+        }
+
+        // CISA Known Exploited Vulnerabilities (KEV) Catalog + CIRCL CVE Cross-Check
+        let kev_url = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
+        let (_raw, digest, j) = self.fetch_raw(kev_url).await?;
+        let count = j
+            .get("count")
+            .and_then(Value::as_u64)
+            .or_else(|| j.get("vulnerabilities").and_then(Value::as_array).map(|a| a.len() as u64))
+            .ok_or_else(|| anyhow!("missing CISA KEV count"))?;
+
+        let mut ransomware_cnt = 0u64;
+        let mut recent_year_cnt = 0u64;
+        let cur_year_prefix = format!("{}-", Utc::now().year());
+        if let Some(vulns) = j.get("vulnerabilities").and_then(Value::as_array) {
+            for v in vulns {
+                if v.get("knownRansomwareCampaignUse")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .eq_ignore_ascii_case("Known")
+                {
+                    ransomware_cnt += 1;
+                }
+                if v.get("dateAdded")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .starts_with(&cur_year_prefix)
+                {
+                    recent_year_cnt += 1;
+                }
+            }
+        }
+        let cov = (count.min(65535) << 48)
+            | (ransomware_cnt.min(65535) << 32)
+            | ((Utc::now().year().max(2024) as u64) << 16)
+            | recent_year_cnt.min(65535);
+
+        Ok(ObservationReport {
+            source_name: format!("US-CISA-KEV-S{}", self.agency_slot),
+            value: ObservationValue::Scalar {
+                value_x100: (count * 100) as i64,
+                covariates_packed: cov,
             },
             raw_digest: digest,
         })

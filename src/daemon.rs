@@ -254,7 +254,7 @@ impl SuperOracleDaemon {
                 .await?,
         );
 
-        let mut newly_registered = 0usize;
+        let mut pending_batch: Vec<(&CuratedFeedSpec, [u8; 32], Vec<u8>)> = Vec::new();
         for spec in specs {
             let fid = spec.feed_id();
             let check_cd = encode_call("getFeedSpec(bytes32)", &[AbiArg::Bytes32(fid)]);
@@ -278,25 +278,29 @@ impl SuperOracleDaemon {
                     AbiArg::Bytes(spec.params_json.as_bytes()),
                 ],
             );
+            pending_batch.push((spec, fid, reg_cd));
+        }
 
-            let tx = self
+        let mut newly_registered = 0usize;
+        for chunk in pending_batch.chunks(10) {
+            let calls: Vec<(H160, Vec<u8>, Vec<H160>)> = chunk
+                .iter()
+                .map(|(_spec, _fid, cd)| (oracle_registry, cd.clone(), vec![id_reg, super_oracle]))
+                .collect();
+            let txs = self
                 .rpc
-                .execute_via_identity(
-                    signer,
-                    my_identity,
-                    oracle_registry,
-                    &reg_cd,
-                    &[id_reg, super_oracle],
-                )
+                .execute_batch_via_identity(signer, my_identity, &calls)
                 .await?;
-            newly_registered += 1;
-            info!(
-                "Registered [{}] '{}' (0x{}…) -> tx {}",
-                spec.domain_code,
-                spec.label,
-                &hex::encode(fid)[..12],
-                tx
-            );
+            for ((spec, fid, _), tx) in chunk.iter().zip(txs.iter()) {
+                newly_registered += 1;
+                info!(
+                    "Registered [{}] '{}' (0x{}…) -> tx {}",
+                    spec.domain_code,
+                    spec.label,
+                    &hex::encode(fid)[..12],
+                    tx
+                );
+            }
         }
         Ok(newly_registered)
     }

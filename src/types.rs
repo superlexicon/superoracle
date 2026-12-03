@@ -21,10 +21,16 @@ pub const CAP_AIR_ENVIRONMENTAL: u64 = 1 << 11;
 pub const CAP_ENERGY_GRID_CARBON: u64 = 1 << 12;
 pub const CAP_SPACE_WEATHER_RF: u64 = 1 << 13;
 pub const CAP_SHIPPING_TRANSIT: u64 = 1 << 14;
-pub const CAP_BANKING_ACQUIRING: u64 = 1 << 15;
+pub const CAP_NET_CLOUD_SLA: u64 = 1 << 15;
+pub const CAP_MARITIME_FREIGHT: u64 = 1 << 16;
+pub const CAP_POWER_COMMODITIES: u64 = 1 << 17;
+pub const CAP_SOVEREIGN_RATES: u64 = 1 << 18;
+pub const CAP_BEACON_ANCHORS: u64 = 1 << 19;
+pub const CAP_CIVIL_CYBER_ALERTS: u64 = 1 << 20;
+pub const CAP_BANKING_ACQUIRING: u64 = 1 << 63;
 
-/// Bitmask enabling all 15 public real-world data connector categories (`bits 0..=14`).
-pub const CAP_ALL_PUBLIC: u64 = 0x7FFF;
+/// Bitmask enabling all 21 public real-world data connector categories (`bits 0..=20`).
+pub const CAP_ALL_PUBLIC: u64 = 0x001F_FFFF;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
@@ -63,6 +69,12 @@ pub enum ConnectorKind {
     EnergyGridCarbon = 13,
     SpaceWeatherRf = 14,
     ShippingTransit = 15,
+    NetCloudSla = 16,
+    MaritimeFreight = 17,
+    PowerCommodities = 18,
+    SovereignRates = 19,
+    BeaconAnchors = 20,
+    CivilCyberAlerts = 21,
 }
 
 impl ConnectorKind {
@@ -83,6 +95,12 @@ impl ConnectorKind {
             13 => Some(Self::EnergyGridCarbon),
             14 => Some(Self::SpaceWeatherRf),
             15 => Some(Self::ShippingTransit),
+            16 => Some(Self::NetCloudSla),
+            17 => Some(Self::MaritimeFreight),
+            18 => Some(Self::PowerCommodities),
+            19 => Some(Self::SovereignRates),
+            20 => Some(Self::BeaconAnchors),
+            21 => Some(Self::CivilCyberAlerts),
             _ => None,
         }
     }
@@ -108,6 +126,12 @@ impl ConnectorKind {
             Self::EnergyGridCarbon => "ENERGY_GRID_CARBON",
             Self::SpaceWeatherRf => "SPACE_WEATHER_RF",
             Self::ShippingTransit => "SHIPPING_TRANSIT",
+            Self::NetCloudSla => "NET_CLOUD_SLA",
+            Self::MaritimeFreight => "MARITIME_FREIGHT",
+            Self::PowerCommodities => "POWER_COMMODITIES",
+            Self::SovereignRates => "SOVEREIGN_RATES",
+            Self::BeaconAnchors => "BEACON_ANCHORS",
+            Self::CivilCyberAlerts => "CIVIL_CYBER_ALERTS",
         }
     }
 }

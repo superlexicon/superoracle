@@ -64,8 +64,9 @@ mod tests {
     }
 
     #[test]
-    fn test_all_15_connectors_and_curated_catalog_invariants() {
-        assert_eq!(CAP_ALL_PUBLIC, 0x7FFF);
+    fn test_all_21_connectors_and_curated_catalog_invariants() {
+        assert_eq!(CAP_ALL_PUBLIC, 0x001F_FFFF);
+        assert_eq!(DEFAULT_CURATED_FEEDS.len(), 42);
         let mut seen_ids = HashSet::new();
         let mut seen_connectors = HashSet::new();
 
@@ -87,15 +88,37 @@ mod tests {
                 .expect("curated params_json must be valid JSON");
         }
 
-        // Verify all 15 connector categories (1..=15) have curated representative feeds!
-        for raw in 1u8..=15u8 {
-            let kind = ConnectorKind::from_u8(raw).expect("connector 1..=15");
+        // Verify all 21 connector categories (1..=21) have curated representative feeds!
+        for raw in 1u8..=21u8 {
+            let kind = ConnectorKind::from_u8(raw).expect("connector 1..=21");
             assert!(
                 seen_connectors.contains(&kind),
                 "missing curated feed for connector {:?}",
                 kind
             );
         }
+    }
+
+    #[test]
+    fn test_html_rss_scraping_and_drand_hex_helpers() {
+        use super::connectors::{count_aws_rss_disruptions, decode_hex32, scrape_aaa_fuel_html};
+
+        let sample_aaa = r#"<tr><td>Current Avg.</td><td>$3.4961</td><td>$4.0363</td><td>$4.4244</td><td>$5.5961</td><td>$2.5712</td></tr>"#;
+        let parsed = scrape_aaa_fuel_html(sample_aaa).expect("parse AAA fuel table row");
+        assert!((parsed[0] - 3.4961).abs() < 1e-4);
+        assert!((parsed[3] - 5.5961).abs() < 1e-4);
+        assert!((parsed[4] - 2.5712).abs() < 1e-4);
+
+        let sample_rss = r#"<rss><channel>
+            <item><title>Service disruption: Amazon EC2 (US-EAST-1)</title><pubDate>Thu, 03 Dec 2026 01:00:00 GMT</pubDate></item>
+            <item><title>[RESOLVED] Service disruption: S3</title><pubDate>Thu, 03 Dec 2026 00:10:00 GMT</pubDate></item>
+        </channel></rss>"#;
+        assert_eq!(count_aws_rss_disruptions(sample_rss, "03 Dec 2026"), 1);
+
+        let hex = "7885a267d16dca09242674d19fa1a5950b482b7653f48ffabdc71c7a36a1bf4f";
+        let raw = decode_hex32(hex).expect("valid 32B drand randomness hex");
+        assert_eq!(raw[0], 0x78);
+        assert_eq!(raw[31], 0x4f);
     }
 
     #[test]

@@ -31,7 +31,7 @@ pub const HFS_TYPE_WEATHER_INSURANCE: &str = "WEATHER_INSURANCE";
 pub const HFS_TYPE_EVENT_ORACLE: &str = "EVENT_ORACLE";
 
 const WEATHER_SEED_PREFIX: &str = "SLX_WEATHER_ORACLE_REP_V1";
-const EVENT_SEED_PREFIX: &str = "SLX_EVENT_ORACLE_REP_V1";
+const EVENT_SEED_PREFIX: &str = "SLX_SO_EVENT_ORACLE_REP_V2";
 
 /// Only refresh a `WeatherOracle` or `EventOracle` slot once its last on-chain block is at least
 /// 75 blocks (~5 minutes) behind head, avoiding any redundant transactions or nonce contention.
@@ -335,7 +335,83 @@ async fn derive_live_event_prob_bps(
     hub: &ConnectorHub,
     category: &str,
     title: &str,
+    source_spec: &str,
 ) -> Result<(String, u64, [u8; 32])> {
+    if let Some(json_part) = source_spec.trim().strip_prefix("SO_JSON:") {
+        let parsed_opt = serde_json::from_str::<serde_json::Value>(json_part).ok().or_else(|| {
+            // Gracefully handle 160-byte EventOracle `sourceSpec` cap by matching `"d"` + `"key"` in catalog
+            let extract_str = |tag: &str| -> Option<String> {
+                let idx = json_part.find(tag)?;
+                let rest = &json_part[idx + tag.len()..];
+                let q1 = rest.find('"')?;
+                let after = &rest[q1 + 1..];
+                let q2 = after.find('"')?;
+                Some(after[..q2].to_string())
+            };
+            let extract_num = |tag: &str| -> Option<i64> {
+                let idx = json_part.find(tag)?;
+                let rest = json_part[idx + tag.len()..].trim_start();
+                let end = rest
+                    .find(|c: char| !c.is_ascii_digit() && c != '-')
+                    .unwrap_or(rest.len());
+                rest[..end].parse::<i64>().ok()
+            };
+            let d = extract_str("\"d\":")?;
+            let k = extract_str("\"key\":")?;
+            let cat_spec = crate::catalog::DEFAULT_CURATED_FEEDS
+                .iter()
+                .find(|f| f.domain_code == d && f.key == k)?;
+            let p_val = serde_json::from_str::<serde_json::Value>(cat_spec.params_json)
+                .unwrap_or_else(|_| serde_json::json!({}));
+            Some(serde_json::json!({
+                "c": cat_spec.connector as u8,
+                "d": d,
+                "key": k,
+                "p": p_val,
+                "op": extract_str("\"op\":").unwrap_or_else(|| ">=".to_string()),
+                "k": extract_num("\"k\":").unwrap_or(1000),
+                "s": extract_num("\"s\":").unwrap_or(500),
+            }))
+        });
+        if let Some(v) = parsed_opt {
+            let conn_u8 = v.get("c").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+            if let Some(conn) = ConnectorKind::from_u8(conn_u8) {
+                let p_str = v
+                    .get("p")
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "{}".to_string());
+                let op = v.get("op").and_then(|x| x.as_str()).unwrap_or(">=");
+                let strike_x100 = v.get("k").and_then(|x| x.as_i64()).unwrap_or(0);
+                let scale = v.get("s").and_then(|x| x.as_i64()).unwrap_or(100).max(1);
+                let obs = hub.fetch_connector(conn, &p_str).await?;
+                let prob_bps = match obs.value {
+                    ObservationValue::Scalar { value_x100, .. } => {
+                        let signed_diff = if op == "<=" {
+                            strike_x100.saturating_sub(value_x100)
+                        } else {
+                            value_x100.saturating_sub(strike_x100)
+                        };
+                        let delta_bps = (signed_diff.saturating_mul(2_200)) / scale;
+                        (5_000i64.saturating_add(delta_bps)).clamp(700, 9_300) as u64
+                    }
+                    ObservationValue::Discrete { outcome_code, .. } => {
+                        if outcome_code as i64 == strike_x100.max(1) {
+                            7_800
+                        } else {
+                            3_400
+                        }
+                    }
+                    ObservationValue::Digest { attested_root } => {
+                        // Even/odd LSB parity market for drand / webhook roots (~50% prior, nudged by digest byte)
+                        let parity_nudge = ((attested_root[31] as i64) - 128) * 6;
+                        (5_000i64 + parity_nudge).clamp(3_800, 6_200) as u64
+                    }
+                };
+                return Ok((obs.source_name, prob_bps, obs.raw_digest));
+            }
+        }
+    }
+
     let cat_up = category.trim().to_uppercase();
     let title_up = title.to_uppercase();
 
@@ -420,116 +496,131 @@ async fn sync_event_oracle_slot(
         return Ok(0);
     }
 
-    let slice_cd = encode_call(
-        "getEventsSlice(uint64,uint64)",
-        &[AbiArg::U64(0), AbiArg::U64(24)],
-    );
-    let raw = unwrap_abi_bytes(&rpc.eth_call(ev_oracle, &slice_cd).await?)?;
-    if raw.len() < 16 {
-        return Ok(0);
-    }
-    let returned = read_u64_be(&raw, 8) as usize;
-    let mut pos = 16usize;
     let mut updated = 0usize;
-
-    for _ in 0..returned {
-        if pos + 32 + 96 + 4 > raw.len() {
-            break;
-        }
-        let mut event_id = [0u8; 32];
-        event_id.copy_from_slice(&raw[pos..pos + 32]);
-        let ver = &raw[pos + 32..pos + 128];
-        let status = ver[1];
-        let earliest_resolve_block = read_u64_be(ver, 48);
-
-        let t_len = read_u16_be(&raw, pos + 128) as usize;
-        let c_len = read_u16_be(&raw, pos + 130) as usize;
-        if pos + 132 + t_len + c_len > raw.len() {
-            break;
-        }
-        let title = String::from_utf8_lossy(&raw[pos + 132..pos + 132 + t_len]).to_string();
-        let category =
-            String::from_utf8_lossy(&raw[pos + 132 + t_len..pos + 132 + t_len + c_len]).to_string();
-        pos += 132 + t_len + c_len;
-
-        if status != 1
-            || cur_blk >= earliest_resolve_block
-            || category.eq_ignore_ascii_case("WORLD CUP")
-        {
-            continue;
-        }
-
-        // Check our specific reporter slot inside `getEventDetails(eventId)`
-        let det_cd = encode_call("getEventDetails(bytes32)", &[AbiArg::Bytes32(event_id)]);
-        let Ok(det_hex) = rpc.eth_call(ev_oracle, &det_cd).await else {
-            continue;
-        };
-        let Ok(det) = unwrap_abi_bytes(&det_hex) else {
-            continue;
-        };
-        if det.len() < 124 {
-            continue;
-        }
-        let rep_cnt = det[2] as usize;
-        let dt_len = read_u16_be(&det, 118) as usize;
-        let dc_len = read_u16_be(&det, 120) as usize;
-        let ds_len = read_u16_be(&det, 122) as usize;
-        let slots_off = 124 + dt_len + dc_len + ds_len;
-
-        let mut my_slot_stale = false;
-        for i in 0..rep_cnt {
-            let so = slots_off + i * 108;
-            if so + 108 > det.len() {
-                break;
-            }
-            let slot_id = H160::from_slice(&det[so..so + 20]);
-            if slot_id == rep_identity {
-                let prob_blk = read_u64_be(&det, so + 28);
-                if cur_blk >= prob_blk.saturating_add(STALE_EVENT_BLOCKS) {
-                    my_slot_stale = true;
-                }
-                break;
-            }
-        }
-        if !my_slot_stale {
-            continue;
-        }
-
-        let (src_name, prob_bps, digest) =
-            match derive_live_event_prob_bps(hub, &category, &title).await {
-                Ok(v) => v,
-                Err(e) => {
-                    warn!("⚠ [Slot {slot}] EventOracle connector fetch failed for '{title}': {e}");
-                    continue;
-                }
-            };
-
-        let submit_cd = encode_call(
-            "submitProbability(bytes32,uint64,bytes32)",
-            &[
-                AbiArg::Bytes32(event_id),
-                AbiArg::U64(prob_bps),
-                AbiArg::Bytes32(digest),
-            ],
+    for off in [0u64, 20u64] {
+        let slice_cd = encode_call(
+            "getEventsSlice(uint64,uint64)",
+            &[AbiArg::U64(off), AbiArg::U64(20)],
         );
+        let Ok(slice_hex) = rpc.eth_call(ev_oracle, &slice_cd).await else {
+            break;
+        };
+        let Ok(raw) = unwrap_abi_bytes(&slice_hex) else {
+            break;
+        };
+        if raw.len() < 16 {
+            break;
+        }
+        let returned = read_u64_be(&raw, 8) as usize;
+        if returned == 0 {
+            break;
+        }
+        let mut pos = 16usize;
 
-        if let Ok(tx_hash) = rpc
-            .execute_via_identity_fast(
-                &rep_signer,
-                rep_identity,
-                ev_oracle,
-                &submit_cd,
-                &[id_reg],
-                Duration::from_secs(10),
-            )
-            .await
-        {
-            updated += 1;
-            info!(
-                "✓ [Slot {slot} | {src_name}] Synced EventOracle [{category}] '{title}' -> {prob_bps} bps (tx {tx_hash})"
-            );
-            if updated >= 4 {
+        for _ in 0..returned {
+            if pos + 32 + 96 + 4 > raw.len() {
                 break;
+            }
+            let mut event_id = [0u8; 32];
+            event_id.copy_from_slice(&raw[pos..pos + 32]);
+            let ver = &raw[pos + 32..pos + 128];
+            let status = ver[1];
+            let earliest_resolve_block = read_u64_be(ver, 48);
+
+            let t_len = read_u16_be(&raw, pos + 128) as usize;
+            let c_len = read_u16_be(&raw, pos + 130) as usize;
+            if pos + 132 + t_len + c_len > raw.len() {
+                break;
+            }
+            let title = String::from_utf8_lossy(&raw[pos + 132..pos + 132 + t_len]).to_string();
+            let category =
+                String::from_utf8_lossy(&raw[pos + 132 + t_len..pos + 132 + t_len + c_len]).to_string();
+            pos += 132 + t_len + c_len;
+
+            if status != 1
+                || cur_blk >= earliest_resolve_block
+                || category.eq_ignore_ascii_case("WORLD CUP")
+            {
+                continue;
+            }
+
+            // Check our specific reporter slot inside `getEventDetails(eventId)`
+            let det_cd = encode_call("getEventDetails(bytes32)", &[AbiArg::Bytes32(event_id)]);
+            let Ok(det_hex) = rpc.eth_call(ev_oracle, &det_cd).await else {
+                continue;
+            };
+            let Ok(det) = unwrap_abi_bytes(&det_hex) else {
+                continue;
+            };
+            if det.len() < 124 {
+                continue;
+            }
+            let rep_cnt = det[2] as usize;
+            let dt_len = read_u16_be(&det, 118) as usize;
+            let dc_len = read_u16_be(&det, 120) as usize;
+            let ds_len = read_u16_be(&det, 122) as usize;
+            let slots_off = 124 + dt_len + dc_len + ds_len;
+            if slots_off > det.len() {
+                continue;
+            }
+            let source_spec =
+                String::from_utf8_lossy(&det[124 + dt_len + dc_len..slots_off]).to_string();
+
+            let mut my_slot_stale = false;
+            for i in 0..rep_cnt {
+                let so = slots_off + i * 108;
+                if so + 108 > det.len() {
+                    break;
+                }
+                let slot_id = H160::from_slice(&det[so..so + 20]);
+                if slot_id == rep_identity {
+                    let prob_blk = read_u64_be(&det, so + 28);
+                    if cur_blk >= prob_blk.saturating_add(STALE_EVENT_BLOCKS) {
+                        my_slot_stale = true;
+                    }
+                    break;
+                }
+            }
+            if !my_slot_stale {
+                continue;
+            }
+
+            let (src_name, prob_bps, digest) =
+                match derive_live_event_prob_bps(hub, &category, &title, &source_spec).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        warn!("⚠ [Slot {slot}] EventOracle connector fetch failed for '{title}': {e}");
+                        continue;
+                    }
+                };
+
+            let submit_cd = encode_call(
+                "submitProbability(bytes32,uint64,bytes32)",
+                &[
+                    AbiArg::Bytes32(event_id),
+                    AbiArg::U64(prob_bps),
+                    AbiArg::Bytes32(digest),
+                ],
+            );
+
+            if let Ok(tx_hash) = rpc
+                .execute_via_identity_fast(
+                    &rep_signer,
+                    rep_identity,
+                    ev_oracle,
+                    &submit_cd,
+                    &[id_reg],
+                    Duration::from_secs(10),
+                )
+                .await
+            {
+                updated += 1;
+                info!(
+                    "✓ [Slot {slot} | {src_name}] Synced EventOracle [{category}] '{title}' -> {prob_bps} bps (tx {tx_hash})"
+                );
+                if updated >= 6 {
+                    return Ok(updated);
+                }
             }
         }
     }

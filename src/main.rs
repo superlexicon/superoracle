@@ -127,6 +127,49 @@ async fn main() -> Result<()> {
     if mode == "banking" {
         return run_banking_only(&args[idx..]).await;
     }
+    if mode == "bootstrap" {
+        let mut rpc_url = "http://127.0.0.1:8545".to_string();
+        let mut wasm_dir = "/home/mano/Projects/lexicon-client-web/public/contracts".to_string();
+        let mut manifest_path =
+            "/home/mano/Projects/lexicon-client-web/public/contracts/subnet1-deployments.json"
+                .to_string();
+        while idx < args.len() {
+            match args[idx].as_str() {
+                "--rpc" => {
+                    idx += 1;
+                    if let Some(v) = args.get(idx) {
+                        rpc_url = v.clone();
+                    }
+                }
+                "--wasm-dir" => {
+                    idx += 1;
+                    if let Some(v) = args.get(idx) {
+                        wasm_dir = v.clone();
+                    }
+                }
+                "--manifest" => {
+                    idx += 1;
+                    if let Some(v) = args.get(idx) {
+                        manifest_path = v.clone();
+                    }
+                }
+                other => bail!("unknown `bootstrap` CLI argument: {other}"),
+            }
+            idx += 1;
+        }
+        let (oreg, sora) = superoracle::bootstrap::bootstrap_superoracle_on_subnet(
+            &rpc_url,
+            std::path::Path::new(&wasm_dir),
+            std::path::Path::new(&manifest_path),
+        )
+        .await?;
+        println!(
+            "{{\"oracleRegistry\":\"0x{}\",\"superOracle\":\"0x{}\"}}",
+            hex::encode(oreg.as_bytes()),
+            hex::encode(sora.as_bytes())
+        );
+        return Ok(());
+    }
 
     let mut cfg = DaemonConfig::default();
     let mut priv_key = env::var("SUPERORACLE_PRIVATE_KEY").ok();

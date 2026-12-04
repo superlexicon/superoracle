@@ -14,6 +14,7 @@
 //!    `RewardVoucher`, `SuperOracle`, and arbitrary HFS targets).
 
 pub mod banking;
+pub mod bootstrap;
 pub mod catalog;
 pub mod chain;
 pub mod connectors;

@@ -145,7 +145,7 @@ pub async fn bootstrap_superoracle_on_subnet(
         .enumerate()
     {
         let up_signer = OracleSigner::from_seed_tag(&format!("SLX_SO_BC_UPLOAD_V1:{idx}"), chain_id)?;
-        let n = rpc.fetch_chain_nonce(up_signer.eoa_address()).await?;
+        let n = rpc.fetch_confirmed_nonce(up_signer.eoa_address()).await?;
         if n == 0 {
             let mut payload = Vec::with_capacity(32 + bytes.len());
             payload.extend_from_slice(&ch);
@@ -205,10 +205,10 @@ pub async fn bootstrap_superoracle_on_subnet(
     let sora_addr = compute_hps_address(sora_creator.eoa_address(), 0);
 
     let mut create_txs = Vec::new();
-    if rpc.fetch_chain_nonce(oreg_creator.eoa_address()).await? == 0 {
+    if rpc.fetch_confirmed_nonce(oreg_creator.eoa_address()).await? == 0 {
         create_txs.push(oreg_creator.sign_ordered_tx(0, None, &ch_oreg, 5_000_000, &[])?);
     }
-    if rpc.fetch_chain_nonce(sora_creator.eoa_address()).await? == 0 {
+    if rpc.fetch_confirmed_nonce(sora_creator.eoa_address()).await? == 0 {
         create_txs.push(sora_creator.sign_ordered_tx(0, None, &ch_sora, 5_000_000, &[])?);
     }
     send_batch_raw_and_wait(&rpc, create_txs, "create-oracle-registry-and-superoracle").await?;
@@ -375,7 +375,7 @@ pub async fn bootstrap_superoracle_on_subnet(
         if is_valid {
             continue;
         }
-        let n = rpc.fetch_chain_nonce(rep_signer.eoa_address()).await?;
+        let n = rpc.fetch_confirmed_nonce(rep_signer.eoa_address()).await?;
         if n == 0 {
             create_rep_txs.push(rep_signer.sign_ordered_tx(
                 0,
@@ -413,7 +413,7 @@ pub async fn bootstrap_superoracle_on_subnet(
             let auth_creator =
                 OracleSigner::from_seed_tag(&format!("SLX_SO_REG_AUTH_V1:{idx}:{rep_id:?}"), chain_id)?;
             let auth_addr = compute_hps_address(auth_creator.eoa_address(), 0);
-            if rpc.fetch_chain_nonce(auth_creator.eoa_address()).await? == 0 {
+            if rpc.fetch_confirmed_nonce(auth_creator.eoa_address()).await? == 0 {
                 auth_creates.push(auth_creator.sign_ordered_tx(
                     0,
                     None,

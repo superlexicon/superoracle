@@ -492,6 +492,7 @@ pub fn decode_latest_active_hfs_instance(hex_str: &str) -> Option<H160> {
 pub struct OracleRpcClient {
     http: Client,
     rpc_url: String,
+    rpc_urls: Vec<String>,
     /// Local in-memory per-EOA nonce tracker: bootstrapped once from chain on cold start,
     /// incremented atomically in RAM per tx/batch (`0` RPC round-trips), and self-healed
     /// from chain only if a send or receipt error occurs.
@@ -504,9 +505,20 @@ impl OracleRpcClient {
             .timeout(Duration::from_secs(18))
             .build()
             .expect("build reqwest client");
+        let mut rpc_urls: Vec<String> = rpc_url
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_rpc_url)
+            .collect();
+        if rpc_urls.is_empty() {
+            rpc_urls.push(normalize_rpc_url(DEFAULT_PUBLIC_RPC_URL));
+        }
+        let primary = rpc_urls[0].clone();
         Self {
             http,
-            rpc_url: normalize_rpc_url(rpc_url),
+            rpc_url: primary,
+            rpc_urls,
             nonces: Arc::new(AsyncMutex::new(HashMap::new())),
         }
     }
@@ -516,15 +528,41 @@ impl OracleRpcClient {
     }
 
     pub async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        });
+        if method == "eth_sendRawTransaction" && self.rpc_urls.len() > 1 {
+            let mut first_ok: Option<Value> = None;
+            let mut last_err: Option<anyhow::Error> = None;
+            for url in &self.rpc_urls {
+                match self.http.post(url).json(&body).send().await {
+                    Ok(r) => match r.json::<Value>().await {
+                        Ok(resp) => {
+                            if let Some(err) = resp.get("error") {
+                                last_err = Some(anyhow!("RPC {method} @ {url} error: {err}"));
+                            } else if first_ok.is_none() {
+                                first_ok = Some(resp.get("result").cloned().unwrap_or(Value::Null));
+                            }
+                        }
+                        Err(e) => last_err = Some(anyhow!("invalid JSON-RPC @ {url}: {e}")),
+                    },
+                    Err(e) => last_err = Some(anyhow!("RPC {method} to {url} failed: {e}")),
+                }
+            }
+            if let Some(res) = first_ok {
+                return Ok(res);
+            }
+            if let Some(err) = last_err {
+                return Err(err);
+            }
+        }
         let resp: Value = self
             .http
             .post(&self.rpc_url)
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": method,
-                "params": params,
-            }))
+            .json(&body)
             .send()
             .await
             .with_context(|| format!("RPC request {method} to {} failed", self.rpc_url))?
@@ -554,6 +592,15 @@ impl OracleRpcClient {
             }
         }
         fallback
+    }
+
+    /// Queries the authoritative confirmed (`latest`) nonce from the node.
+    pub async fn fetch_confirmed_nonce(&self, eoa: H160) -> Result<u64> {
+        let addr_hex = format!("0x{}", hex::encode(eoa.as_bytes()));
+        let v = self
+            .rpc("eth_getTransactionCount", json!([addr_hex, "latest"]))
+            .await?;
+        Ok(decode_u64_word(v.as_str().unwrap_or("0x0")))
     }
 
     /// Queries the authoritative next nonce from the node (`pending`, falling back to `latest`).

@@ -543,6 +543,19 @@ impl OracleRpcClient {
         Ok(decode_u64_word(v.as_str().unwrap_or("0x0")))
     }
 
+    /// Queries the subnet's live EIP-155 `eth_chainId` (`u53` derived from the subnet's 128-bit ShortUUID `chain_id`).
+    pub async fn fetch_chain_id(&self, fallback: u64) -> u64 {
+        if let Ok(v) = self.rpc("eth_chainId", json!([])).await {
+            if let Some(s) = v.as_str() {
+                let cid = decode_u64_word(s);
+                if cid > 0 {
+                    return cid;
+                }
+            }
+        }
+        fallback
+    }
+
     /// Queries the authoritative next nonce from the node (`pending`, falling back to `latest`).
     pub async fn fetch_chain_nonce(&self, eoa: H160) -> Result<u64> {
         let addr_hex = format!("0x{}", hex::encode(eoa.as_bytes()));
@@ -642,7 +655,14 @@ impl OracleRpcClient {
         extra_targets: &[H160],
         receipt_timeout: Duration,
     ) -> Result<String> {
-        let eoa = signer.eoa_address();
+        let live_cid = if signer.chain_id == 0 {
+            self.fetch_chain_id(DEFAULT_CHAIN_ID).await
+        } else {
+            signer.chain_id
+        };
+        let mut live_signer = signer.clone();
+        live_signer.chain_id = live_cid;
+        let eoa = live_signer.eoa_address();
         let outer = encode_identity_execute(target_hfs, inner_calldata);
         let mut all_targets = vec![identity_addr, target_hfs];
         all_targets.extend_from_slice(extra_targets);
@@ -654,7 +674,7 @@ impl OracleRpcClient {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
             let nonce = self.alloc_nonces(eoa, 1).await?;
-            let raw = signer.sign_ordered_tx(
+            let raw = live_signer.sign_ordered_tx(
                 nonce,
                 Some(identity_addr),
                 &outer,

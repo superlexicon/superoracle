@@ -48,13 +48,17 @@ pub struct OcbcMerchantCardConfig {
     #[serde(default)]
     pub txn_signature_secret: String,
     /// Enforce constant-time `txnSignature2` verification on responses when `txn_signature_secret` is non-empty.
-    #[serde(default)]
+    #[serde(default = "default_enforce_response_signature")]
     pub enforce_response_signature: bool,
     pub max_webhook_skew_secs: u64,
     /// Merchant Discount Rate (MDR) in basis points (e.g. `200` = `2.00%`) used when grouping queried
     /// `SETTLED` card transactions into a merchant settlement batch.
     #[serde(default = "default_mdr_bps")]
     pub default_mdr_bps: u64,
+}
+
+fn default_enforce_response_signature() -> bool {
+    true
 }
 
 fn default_mdr_bps() -> u64 {
@@ -66,8 +70,8 @@ impl Default for OcbcMerchantCardConfig {
         Self {
             acquirer_id: "ocbc_merchant_card".into(),
             base_url: "https://api.ocbc.com".into(),
-            txn_signature_secret: "whsec_ocbc_merchant_card_dev".into(),
-            enforce_response_signature: false,
+            txn_signature_secret: String::new(),
+            enforce_response_signature: true,
             max_webhook_skew_secs: 300,
             default_mdr_bps: 200,
         }
